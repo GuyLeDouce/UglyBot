@@ -40,9 +40,11 @@ async function run() {
   const env = { CHARM_CLAIM_PORTAL_ENABLED: '1', CHARM_CLAIM_SHARED_SECRET: secret,
     CHARM_CLAIM_PORTAL_ADMIN_DISCORD_ID: admin, CHARM_CLAIM_INTERNAL_PORT: '55921' };
   let executions = 0;
+  let quoteCalls = 0;
   const server = await startClaimPortalApi({
     pool, guildId: guild, env,
     quote: async (g, d) => {
+      quoteCalls++;
       assert.equal(g, guild);
       assert.equal(d, admin);
       await new Promise((done) => setTimeout(done, 5100));
@@ -59,7 +61,13 @@ async function run() {
     assert.equal((await post(route, body, signed(route, body, now - 61000))).status, 403);
     const spoofed = JSON.stringify({ discordId: guild });
     assert.equal((await post(route, spoofed, signed(route, spoofed))).status, 403);
-    const response = await post(route, body, headers);
+    const [response, joined] = await Promise.all([
+      post(route, body, headers),
+      post(route, body, signed(route, body)),
+    ]);
+    assert.equal(joined.status, 200);
+    assert.deepEqual(await joined.json(), { claimableAmount: 10 });
+    assert.equal(quoteCalls, 1);
     assert.equal(response.status, 200);
     assert.deepEqual(await response.json(), { claimableAmount: 10 });
     await new Promise((done) => setTimeout(done, 1300));
