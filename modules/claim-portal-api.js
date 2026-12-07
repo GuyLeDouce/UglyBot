@@ -1,0 +1,115 @@
+const { createServer } = require('node:http');
+const { createHash, createHmac, timingSafeEqual } = require('node:crypto');
+
+const defaultRoute = '/internal/claims/quote';
+const actions = new Map([
+  [defaultRoute, 'quote'],
+  ['/internal/claims/execute', 'execute'],
+  ['/internal/claims/status', 'status'],
+]);
+const requestIdPattern = /^[a-zA-Z0-9_-]{16,100}$/;
+const confirmationPattern = /^\d{13}\.[a-f0-9]{64}\.[a-f0-9]{64}$/;
+const skew = 60_000;
+const maximumResponseBytes = 2 * 1024 * 1024;
+const identity = /^[0-9]{17,22}$/;
+
+function validSignature(headers, body, secrets, now, route = defaultRoute) {
+  const timestamp = headers['x-claim-timestamp'];
+  const nonce = headers['x-claim-nonce'];
+  const signature = headers['x-claim-signature'];
+  if (
+    typeof timestamp !== 'string' || !/^\d{13}$/.test(timestamp) ||
+    Math.abs(now - Number(timestamp)) > skew ||
+    typeof nonce !== 'string' || !/^[a-f0-9]{48}$/.test(nonce) ||
+    typeof signature !== 'string' || !/^[a-f0-9]{64}$/.test(signature)
+  ) return false;
+
+  const hash = createHash('sha256').update(body).digest('hex');
+  const input = ['uglybot-claim-v1', 'POST', route, timestamp, nonce, hash].join('\n');
+  return secrets.some((secret) => timingSafeEqual(
+    createHmac('sha256', secret).update(input).digest(), Buffer.from(signature, 'hex')
+  ));
+}
+
+async function startClaimPortalApi({ pool, quote, execute, status, guildId, env = process.env }) {
+  if (env.CHARM_CLAIM_PORTAL_ENABLED !== '1') return;
+  const adminId = env.CHARM_CLAIM_PORTAL_ADMIN_DISCORD_ID;
+  const secrets = [env.CHARM_CLAIM_SHARED_SECRET, env.CHARM_CLAIM_PREVIOUS_SECRET].filter(Boolean);
+  const port = Number(env.CHARM_CLAIM_INTERNAL_PORT || 8061);
+  if (
+    !identity.test(adminId ?? '') || !identity.test(guildId ?? '') ||
+    !secrets.length || secrets.some((secret) => secret.length < 32) ||
+    !Number.isInteger(port) || port < 1024 || port > 65535 || port === Number(env.PORT)
+  ) throw new Error('Invalid claim portal configuration');
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS claim_portal_nonces (
+      nonce TEXT PRIMARY KEY,
+      expires_at TIMESTAMPTZ NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS claim_portal_nonces_expiration
+      ON claim_portal_nonces (expires_at);
+  `);
+  const handlers = { quote, execute, status };
+  const active = new Set();
+  const nextAllowed = new Map();
+  const server = createServer({ requestTimeout: 6000, headersTimeout: 5000, maxHeaderSize: 4096 }, async (req, res) => {
+    const reply = (status, body = {}) => {
+      const json = JSON.stringify(body);
+      res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(json);
+    };
+    const action = actions.get(req.url);
+    if (req.method !== 'POST' || !action || !handlers[action] || req.headers.origin) return reply(404);
+    if (req.headers['content-type'] !== 'application/json') return reply(415);
+    const length = Number(req.headers['content-length']);
+    if (!Number.isInteger(length) || length < 1 || length > 512) return reply(413);
+    let reading = false;
+    try {
+      let body = '';
+      let received = 0;
+      req.setTimeout(5000, () => req.destroy());
+      for await (const chunk of req) {
+        received += chunk.length;
+        if (received > length) return reply(413);
+        body += chunk.toString('utf8');
+      }
+      const now = Date.now();
+      if (received !== length || !validSignature(req.headers, body, secrets, now, req.url)) return reply(403);
+      let input;
+      try { input = JSON.parse(body); } catch { return reply(400); }
+      if (input?.discordId !== adminId) return reply(403);
+      const size = { quote: 1, status: 2, execute: 3 }[action];
+      if (
+        Object.keys(input).length !== size ||
+        (action !== 'quote' && !requestIdPattern.test(input.requestId ?? '')) ||
+        (action === 'execute' && !confirmationPattern.test(input.confirmed ?? ''))
+      ) return reply(400);
+      if (active.has(action) || now < (nextAllowed.get(action) ?? 0)) return reply(429);
+      active.add(action);
+      reading = true;
+      nextAllowed.set(action, now + 1250);
+      await pool.query('DELETE FROM claim_portal_nonces WHERE expires_at < NOW()');
+      const nonce = await pool.query(
+        'INSERT INTO claim_portal_nonces (nonce, expires_at) VALUES ($1, $2) ON CONFLICT DO NOTHING',
+        [req.headers['x-claim-nonce'], new Date(Number(req.headers['x-claim-timestamp']) + skew + 1000)]
+      );
+      if (!nonce.rowCount) return reply(403);
+      const result = await handlers[action](guildId, adminId, { requestId: input.requestId, confirmed: input.confirmed });
+      if (Buffer.byteLength(JSON.stringify(result)) > maximumResponseBytes) return reply(503);
+      return reply(200, result);
+    } catch {
+      if (!res.headersSent && !res.destroyed) reply(503);
+    } finally {
+      if (reading) active.delete(action);
+    }
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, '::', resolve);
+  });
+  server.on('error', () => console.error('Claim portal listener failed'));
+  return server;
+}
+
+module.exports = { startClaimPortalApi, validSignature };
