@@ -61,9 +61,10 @@ async function startClaimPortalApi({ pool, quote, execute, status, guildId, env 
     };
     const action = actions.get(req.url);
     if (req.method !== 'POST' || !action || !handlers[action] || req.headers.origin) return reply(404);
-    if (req.headers['content-type'] !== 'application/json') return reply(415);
-    const length = Number(req.headers['content-length']);
-    if (!Number.isInteger(length) || length < 1 || length > 512) return reply(413);
+    if (req.headers['content-type']?.split(';')[0].trim() !== 'application/json') return reply(415);
+    const declaredLength = req.headers['content-length'];
+    const length = declaredLength === undefined ? null : Number(declaredLength);
+    if (length !== null && (!Number.isInteger(length) || length < 1 || length > 512)) return reply(413);
     let reading = false;
     try {
       let body = '';
@@ -71,14 +72,21 @@ async function startClaimPortalApi({ pool, quote, execute, status, guildId, env 
       req.setTimeout(5000, () => req.destroy());
       for await (const chunk of req) {
         received += chunk.length;
-        if (received > length) return reply(413);
+        if (received > 512 || (length !== null && received > length)) return reply(413);
         body += chunk.toString('utf8');
       }
       const now = Date.now();
-      if (received !== length || !validSignature(req.headers, body, secrets, now, req.url)) return reply(403);
+      if (!received || (length !== null && received !== length)) return reply(400);
+      if (!validSignature(req.headers, body, secrets, now, req.url)) {
+        console.warn('Claim API request signature rejected');
+        return reply(403);
+      }
       let input;
       try { input = JSON.parse(body); } catch { return reply(400); }
-      if (input?.discordId !== adminId) return reply(403);
+      if (input?.discordId !== adminId) {
+        console.warn('Claim API caller identity rejected');
+        return reply(403);
+      }
       const hasCursor = Object.hasOwn(input, 'historyBefore');
       const size = { quote: hasCursor ? 2 : 1, status: 2, execute: 3 }[action];
       if (
@@ -100,7 +108,9 @@ async function startClaimPortalApi({ pool, quote, execute, status, guildId, env 
       const result = await handlers[action](guildId, adminId, { requestId: input.requestId, confirmed: input.confirmed, historyBefore: input.historyBefore });
       if (Buffer.byteLength(JSON.stringify(result)) > maximumResponseBytes) return reply(503);
       return reply(200, result);
-    } catch {
+    } catch (error) {
+      const code = typeof error?.code === 'string' && /^[A-Z0-9_]{1,32}$/.test(error.code) ? error.code : 'UNAVAILABLE';
+      console.warn('Claim API operation could not finish', action, code);
       if (!res.headersSent && !res.destroyed) reply(503);
     } finally {
       if (reading) active.delete(action);
