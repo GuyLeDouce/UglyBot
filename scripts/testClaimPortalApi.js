@@ -83,6 +83,35 @@ async function run() {
     server.close();
     await once(server, 'close');
   }
+  const holderEnv = { ...env, CHARM_CLAIM_HOLDERS_ENABLED: '1', CHARM_CLAIM_INTERNAL_PORT: '55922' };
+  const holderServer = await startClaimPortalApi({
+    pool, guildId: guild, env: holderEnv,
+    quote: async (g, d) => {
+      assert.equal(g, guild);
+      return { caller: d };
+    },
+    status: async (g, d) => ({ guild: g, caller: d }),
+  });
+  try {
+    const postHolder = (path, data, auth) => fetch(`http://[::1]:${holderEnv.CHARM_CLAIM_INTERNAL_PORT}${path}`, {
+      method: 'POST', headers: { 'content-type': 'application/json', ...auth }, body: data,
+    });
+    const member = '345678901234567890';
+    const memberBody = JSON.stringify({ discordId: member });
+    const [ownerQuote, memberQuote] = await Promise.all([
+      postHolder(route, body, signed(route, body)),
+      postHolder(route, memberBody, signed(route, memberBody)),
+    ]);
+    assert.deepEqual(await ownerQuote.json(), { caller: admin });
+    assert.deepEqual(await memberQuote.json(), { caller: member });
+    assert.equal((await postHolder(route, memberBody, signed(route, body))).status, 403);
+    const path = '/internal/claims/status';
+    const status = JSON.stringify({ discordId: member, requestId: 'a-valid-test-request' });
+    assert.deepEqual(await (await postHolder(path, status, signed(path, status))).json(), { guild, caller: member });
+  } finally {
+    holderServer.close();
+    await once(holderServer, 'close');
+  }
   console.log('Private claim transport checks passed.');
 }
 run().catch((error) => { console.error(error); process.exitCode = 1; });

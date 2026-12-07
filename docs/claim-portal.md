@@ -12,10 +12,11 @@ The read-only quote projects the existing guild reward engine and claims tables.
 | UglyBot | CHARM_CLAIM_PREVIOUS_SECRET | Optional previous secret during rotation |
 | UglyBot | CHARM_CLAIM_INTERNAL_PORT | 8061, an internal port distinct from any public port |
 | UglyBot | CHARM_CLAIM_PORTAL_ADMIN_DISCORD_ID | Discord ID of the configured UglyDex owner |
+| Both | CHARM_CLAIM_HOLDERS_ENABLED | 0 for owner preview, 1 on both services for holder rollout |
 | UglyBot | CHARM_CLAIM_GUARDED_ENGINE_ENABLED | 0 until guarded Discord cutover |
 | UglyDex | CHARM_CLAIM_INTERNAL_URL | http://uglybot.railway.internal:8061 in the shared production environment |
 
-Public access is disabled by code. The web portal requires the single configured owner's own Discord OAuth session and existing Discord tracking consent. It never uses a Work admin session for a payout.
+Owner preview requires the configured owner's own Discord OAuth session and existing Discord tracking consent. When the holder switch is on, UglyDex verifies current Squigs Reloaded ownership and Discord OAuth before signing the holder's Discord identity. UglyBot uses that signed identity for the existing per-Discord quote, execution and status flows. The private listener continues to require a valid signature and unique nonce. A Work admin session cannot authorize a payout.
 
 ## Cutover and rollback
 
@@ -24,7 +25,7 @@ Public access is disabled by code. The web portal requires the single configured
 3. Deploy with the guarded engine and live payouts disabled. Verify private quote parity for the owner and direct route access with a non-admin.
 4. Drain the old bot process before enabling guarded claims, then confirm only the new guarded version can handle Discord claims. The old implementation does not check reservation rows.
 5. After the guarded Discord path is verified, enable live web claims on both services and have the owner deliberately submit their own claim.
-6. To roll back the web launch, disable both web live flags. Keep the guarded Discord version active and retain the claims tables. Do not restore an unguarded handler while any guarded operation may exist or any provider outcome remains uncertain.
+6. For a holder launch, first enable the holder switch on UglyBot, then UglyDex. To return to owner preview, disable the holder switch on UglyDex and then UglyBot. To pause all web payouts, disable both web live flags. Keep the guarded Discord version active and retain the claims tables. Do not restore an unguarded handler while any guarded operation may exist or any provider outcome remains uncertain.
 
 The bot applies additive claims schema when the guarded engine is enabled. Historic untracked claim sources remain null.
 
