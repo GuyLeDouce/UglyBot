@@ -1,0 +1,33 @@
+name: Passive claim checks
+on:
+  push:
+    branches: [main, 'feat/charm-claim-portal']
+    paths:
+      - 'index.js'
+      - 'modules/claim-portal-api.js'
+      - 'modules/passive-claim-*.js'
+      - 'scripts/testClaimPortalApi.js'
+      - 'scripts/testPassiveClaimLedger.js'
+      - '.github/workflows/passive-claim-checks.yml'
+  pull_request:
+    paths:
+      - 'index.js'
+      - 'modules/claim-portal-api.js'
+      - 'modules/passive-claim-*.js'
+      - 'scripts/testClaimPortalApi.js'
+      - 'scripts/testPassiveClaimLedger.js'
+      - '.github/workflows/passive-claim-checks.yml'
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - run: npm install --no-save --package-lock=false embedded-postgres@18.4.0-beta.17
+      - run: node --check index.js && npm run test:rewards
+      - run: node scripts/testClaimPortalApi.js
+      - run: node scripts/testPassiveClaimLedger.js
