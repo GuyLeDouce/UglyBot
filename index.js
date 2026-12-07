@@ -5087,13 +5087,23 @@ async function getPassiveClaimQuote(guildId, links, settings, calculationTime) {
   };
 }
 
+const claimCutoverPaused = process.env.CHARM_CLAIM_CUTOVER_PAUSED === '1';
 const guardedClaimsEnabled = process.env.CHARM_CLAIM_GUARDED_ENGINE_ENABLED === '1';
-const webClaimsEnabled = guardedClaimsEnabled && process.env.CHARM_CLAIM_LIVE_ENABLED === '1';
+const webClaimsEnabled = !claimCutoverPaused && guardedClaimsEnabled && process.env.CHARM_CLAIM_LIVE_ENABLED === '1';
 const passiveClaimLedger = require('./modules/passive-claim-ledger');
 const guardedClaimsReady = guardedClaimsEnabled
   ? claimsSchemaReady.then(() => passiveClaimLedger.ensurePassiveClaimLedger(claimsPool))
   : claimsSchemaReady;
 guardedClaimsReady.catch(() => console.error('Guarded passive claim storage is unavailable'));
+if (claimCutoverPaused || guardedClaimsEnabled) {
+  guardedClaimsReady.then(async () => {
+    const { rows } = await claimsPool.query(
+      "SELECT COUNT(DISTINCT claim_attempt_id)::integer AS pending FROM claim_attempt_nfts WHERE guild_id = $1 AND status = 'pending'",
+      [GUILD_ID]
+    );
+    console.info('Passive claim cutover', { paused: claimCutoverPaused, guarded: guardedClaimsEnabled, web: webClaimsEnabled, legacyPending: rows[0].pending });
+  }).catch(() => console.error('Passive claim cutover preflight unavailable'));
+}
 
 async function passiveClaimInputs(guildId, discordId) {
   const [links, configured] = await Promise.all([getWalletLinks(guildId, discordId), getGuildSettings(guildId)]);
@@ -7602,6 +7612,13 @@ async function handleClaimCalculation(interaction) {
 }
 
 async function handleClaim(interaction) {
+  if (claimCutoverPaused) {
+    await respondInteraction(interaction, {
+      content: 'Passive claim payouts are briefly paused during an upgrade. Your accrued rewards remain available.',
+      flags: 64,
+    });
+    return;
+  }
   const guildId = interaction.guild.id;
   if (guardedClaimsEnabled) {
     let content = 'We could not process your claim right now. Please check with staff before retrying.';
