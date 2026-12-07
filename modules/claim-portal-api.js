@@ -75,6 +75,9 @@ async function startClaimPortalApi({ pool, quote, execute, status, guildId, env 
         if (received > 512 || (length !== null && received > length)) return reply(413);
         body += chunk.toString('utf8');
       }
+      // The socket deadline above protects body delivery. A valid quote can
+      // outlast that deadline while the bot reads ownership and trait providers.
+      req.setTimeout(0);
       const now = Date.now();
       if (!received || (length !== null && received !== length)) return reply(400);
       if (!validSignature(req.headers, body, secrets, now, req.url)) {
