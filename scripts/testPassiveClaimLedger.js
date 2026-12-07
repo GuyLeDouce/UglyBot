@@ -4,6 +4,7 @@ const path = require('node:path');
 const os = require('node:os');
 const vm = require('node:vm');
 const { Pool } = require('pg');
+const { createPassiveClaimService } = require('../modules/passive-claim-service');
 const {
   ClaimConflict, ensurePassiveClaimLedger, reservePassiveClaim,
   transitionPassiveClaim, recordPaidPassiveClaim,
@@ -72,7 +73,56 @@ async function run() {
     assert.equal(next.created, true);
     await transitionPassiveClaim(pool, next.operation.id, 'reserved', 'failed');
     assert.equal((await pool.query('SELECT * FROM passive_claim_reservations')).rowCount, 0);
-    console.log('Passive claim PostgreSQL ledger checks passed.');
+    const settings = { drip_api_key: 'fixture', drip_realm_id: 'realm', currency_id: 'charm' };
+    let mode = 'settles';
+    let sends = 0;
+    let receiptAttempts = 0;
+    let liveQuote = {
+      ...quote, quotedAt: new Date().toISOString(), scoringErrors: [],
+      nftEntries: [{ ...entry, tokenId: '78', rewardStartAt: new Date(0) }],
+    };
+    const service = createPassiveClaimService({
+      pool, inputs: async () => ({ links: [{ id: 'fixture-wallet' }], settings }),
+      calculate: async () => structuredClone(liveQuote),
+      recipientFor: async () => 'recipient',
+      senderId: () => 'sender',
+      payout: async () => {
+        sends++;
+        if (mode === 'ambiguous') throw new Error('Provider response was interrupted');
+        return mode === 'declines' ? { rejected: true } : { reference: 'fixture-reference-2' };
+      },
+      postReceipt: async () => { receiptAttempts++; throw new Error('Discord offline'); },
+      readClaimStates, nftKey, confirmationSecret: 'fixture-secret-only-used-in-tests',
+    });
+    const getConfirmation = () => service.confirmation('guild', 'holder', [{ id: 'wallet' }], settings, liveQuote);
+    const execute = async (source, requestId, supplied) => service.execute({
+      guildId: 'guild', discordId: 'holder', source, requestId, confirmed: supplied,
+    });
+
+    const stale = await getConfirmation();
+    liveQuote = { ...liveQuote, claimableAmount: 51 };
+    assert.equal((await execute('uglydex', 'web-stale-id-00001', stale)).status, 'refresh');
+    assert.equal(sends, 0);
+    const click = await getConfirmation();
+    const completed = await execute('uglydex', 'web-confirmed-00001', click);
+    assert.equal(completed.status, 'completed');
+    assert.equal((await execute('uglydex', 'web-confirmed-00001', click)).id, completed.id);
+    assert.equal(receiptAttempts, 1);
+    assert.equal(sends, 1);
+    assert.equal((await service.status('guild', 'other-holder', 'web-confirmed-00001')), null);
+
+    mode = 'ambiguous';
+    liveQuote = { ...liveQuote, nftEntries: [{ ...entry, tokenId: '79', rewardStartAt: new Date(0) }] };
+    const uncertain = await execute('discord', 'discord-ambiguous-01');
+    assert.equal(uncertain.status, 'reconciliation');
+    assert.equal((await execute('uglydex', 'web-overlap-000001', await getConfirmation())).status, 'conflict');
+    assert.equal(sends, 2);
+
+    mode = 'declines';
+    liveQuote = { ...liveQuote, nftEntries: [{ ...entry, tokenId: '80', rewardStartAt: new Date(0) }] };
+    assert.equal((await execute('uglydex', 'web-rejected-000001', await getConfirmation())).status, 'failed');
+    assert.equal((await pool.query('SELECT * FROM passive_claim_reservations WHERE token_id = $1', ['80'])).rowCount, 0);
+    console.log('Passive claim PostgreSQL ledger and mocked payout checks passed.');
   } finally {
     if (pool) await pool.end();
     await pg.stop().catch(() => {});

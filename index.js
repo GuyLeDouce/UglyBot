@@ -5118,18 +5118,22 @@ async function guardedClaimRecipient(guildId, discordId, links, settings) {
   return stored.every((id) => candidateIds.includes(id)) ? String(member.id) : null;
 }
 
-async function guardedClaimPayout(recipient, amount, settings) {
+function guardedClaimPayout(recipient, amount, settings) {
+  return awardDripPoints(settings.drip_realm_id, [recipient], amount, settings.currency_id, settings, {
+    guardedPassiveClaim: true,
+  });
+}
+
+async function awardGuardedPassiveClaim(recipient, amount, settings) {
   const sender = resolveConfiguredDripSenderMemberId();
   if (!sender || sender === recipient || sender === DISCORD_CLIENT_ID || !Number.isSafeInteger(amount) || amount <= 0) {
     return { rejected: true };
   }
   const realm = encodeURIComponent(settings.drip_realm_id);
   const url = `https://api.drip.re/api/v1/realms/${realm}/members/${encodeURIComponent(sender)}/transfer`;
-  const response = await fetchWithTimeout(url, {
-    timeoutMs: 15000, timeout: 15000, size: 65536, redirect: 'error',
-    method: 'PATCH', headers: buildDripHeaders(settings, true),
-    body: JSON.stringify({ amount, recipientId: recipient, currencyId: String(settings.currency_id) }),
-  });
+  const response = await postDripTransfer(url, settings, {
+    amount, recipientId: recipient, currencyId: String(settings.currency_id),
+  }, { timeout: 15000, size: 65536, redirect: 'error' });
   if (!response.ok) {
     response.body?.destroy?.();
     if ([400, 401, 403, 404, 422, 429].includes(response.status)) return { rejected: true };
@@ -5185,7 +5189,7 @@ const passiveClaimService = require('./modules/passive-claim-service').createPas
   senderId: resolveConfiguredDripSenderMemberId,
 });
 
-async function getClaimPortalQuote(guildId, discordId) {
+async function getClaimPortalQuote(guildId, discordId, { historyBefore } = {}) {
   await guardedClaimsReady;
   const { links, settings } = await passiveClaimInputs(guildId, discordId);
   const quote = await getPassiveClaimQuote(guildId, links, settings);
@@ -5212,9 +5216,9 @@ async function getClaimPortalQuote(guildId, discordId) {
     `SELECT id::text, amount::text, nft_count, created_at, receipt_channel_id, receipt_message_id,
       to_jsonb(claim_events)->>'source' AS source
      FROM claim_events
-     WHERE guild_id = $1 AND discord_id = $2
-     ORDER BY created_at DESC, id DESC LIMIT 51`,
-    [guildId, discordId]
+     WHERE guild_id = $1 AND discord_id = $2 AND ($3::bigint IS NULL OR id < $3::bigint)
+     ORDER BY id DESC LIMIT 51`,
+    [guildId, discordId, historyBefore || null]
   );
   return {
     quotedAt: quote.quotedAt || new Date().toISOString(),
@@ -7112,7 +7116,22 @@ function resolveConfiguredDripSenderMemberId() {
   return normalizeDripMemberId(DRIP_SENDER_ID) || normalizeDripMemberId(DEFAULT_DRIP_MEMBER_SENDER_ID) || null;
 }
 
+function postDripTransfer(url, settings, payload, options = {}) {
+  return fetchWithTimeout(url, {
+    timeoutMs: 15000,
+    headers: buildDripHeaders(settings, true),
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+    ...options,
+  });
+}
+
 async function awardDripPoints(realmId, memberIds, tokens, currencyId, settings, options = {}) {
+  if (options.guardedPassiveClaim === true) {
+    if (!Array.isArray(memberIds) || memberIds.length !== 1) return { rejected: true };
+    return awardGuardedPassiveClaim(memberIds[0], tokens, settings);
+  }
+
   // Opt-in only: preserve all legacy callers and their original fallback behavior.
   // Mad Libs must not try currency-less payloads or another route after a failed debit.
   if (options.madlibStrictTransfer === true) {
@@ -7202,12 +7221,7 @@ async function awardDripPoints(realmId, memberIds, tokens, currencyId, settings,
             recipientId,
             payload,
           });
-          const res = await fetchWithTimeout(url, {
-            timeoutMs: 15000,
-            headers: buildDripHeaders(settings, true),
-            method: 'PATCH',
-            body: JSON.stringify(payload),
-          });
+          const res = await postDripTransfer(url, settings, payload);
           if (res.ok) {
             const data = await res.json().catch(() => ({}));
             return {

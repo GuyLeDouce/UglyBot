@@ -79,9 +79,11 @@ async function startClaimPortalApi({ pool, quote, execute, status, guildId, env 
       let input;
       try { input = JSON.parse(body); } catch { return reply(400); }
       if (input?.discordId !== adminId) return reply(403);
-      const size = { quote: 1, status: 2, execute: 3 }[action];
+      const hasCursor = Object.hasOwn(input, 'historyBefore');
+      const size = { quote: hasCursor ? 2 : 1, status: 2, execute: 3 }[action];
       if (
         Object.keys(input).length !== size ||
+        (hasCursor && (action !== 'quote' || typeof input.historyBefore !== 'string' || !/^[0-9]{1,18}$/.test(input.historyBefore))) ||
         (action !== 'quote' && !requestIdPattern.test(input.requestId ?? '')) ||
         (action === 'execute' && !confirmationPattern.test(input.confirmed ?? ''))
       ) return reply(400);
@@ -95,7 +97,7 @@ async function startClaimPortalApi({ pool, quote, execute, status, guildId, env 
         [req.headers['x-claim-nonce'], new Date(Number(req.headers['x-claim-timestamp']) + skew + 1000)]
       );
       if (!nonce.rowCount) return reply(403);
-      const result = await handlers[action](guildId, adminId, { requestId: input.requestId, confirmed: input.confirmed });
+      const result = await handlers[action](guildId, adminId, { requestId: input.requestId, confirmed: input.confirmed, historyBefore: input.historyBefore });
       if (Buffer.byteLength(JSON.stringify(result)) > maximumResponseBytes) return reply(503);
       return reply(200, result);
     } catch {

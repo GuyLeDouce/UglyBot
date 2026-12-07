@@ -36,6 +36,7 @@ Use the existing restricted UglyBot shell and existing database connection. Neve
 - Compare the stored destination, time, and amount with independent DRIP records. If DRIP cannot independently establish the outcome, keep the reservation.
 - For independently confirmed settlement, run `node scripts/reconcilePassiveClaim.js paid OPERATION_UUID AUDIT_EVIDENCE_REF PROVIDER_TRANSACTION_ID`.
 - For an independently confirmed rejection, run `node scripts/reconcilePassiveClaim.js failed OPERATION_UUID AUDIT_EVIDENCE_REF`.
+- A reservation still in reserved state after five minutes can be released with the failed command and an audit reference. A successful release fences the old worker out before its provider write.
 - Finalize a durably confirmed payout after a record failure with `node scripts/reconcilePassiveClaim.js finalize OPERATION_UUID`.
 
 These commands never call DRIP or initiate a transfer. A receipt notification failure does not reverse a payout or re-open the NFT interval. Staff can use the claim operation and Discord receipt references to reconcile notification issues.

@@ -198,7 +198,8 @@ async function reviewPassiveClaim(pool, { id, outcome, evidence, providerReferen
       SET status = $2, provider_reference = $3, review_evidence = $4, reviewed_at = NOW(), updated_at = NOW()
       WHERE id = $1 AND (
         status = 'reconciliation' OR
-        (status = 'processing' AND updated_at < NOW() - INTERVAL '5 minutes')
+        (status = 'processing' AND updated_at < NOW() - INTERVAL '5 minutes') OR
+        (status = 'reserved' AND $2 = 'failed' AND updated_at < NOW() - INTERVAL '5 minutes')
       )
       RETURNING id
     `, [id, outcome, outcome === 'paid' ? providerReference : null, evidence]);
