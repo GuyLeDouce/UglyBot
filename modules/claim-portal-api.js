@@ -34,6 +34,7 @@ function validSignature(headers, body, secrets, now, route = defaultRoute) {
 async function startClaimPortalApi({ pool, quote, execute, status, guildId, env = process.env }) {
   if (env.CHARM_CLAIM_PORTAL_ENABLED !== '1') return;
   const adminId = env.CHARM_CLAIM_PORTAL_ADMIN_DISCORD_ID;
+  const holdersEnabled = env.CHARM_CLAIM_HOLDERS_ENABLED === '1';
   const secrets = [env.CHARM_CLAIM_SHARED_SECRET, env.CHARM_CLAIM_PREVIOUS_SECRET].filter(Boolean);
   const port = Number(env.CHARM_CLAIM_INTERNAL_PORT || 8061);
   if (
@@ -53,22 +54,27 @@ async function startClaimPortalApi({ pool, quote, execute, status, guildId, env 
   const handlers = { quote, execute, status };
   const active = new Set();
   const nextAllowed = new Map();
-  let quoteWork;
+  const quotes = new Map();
   let quoteMinute = 0;
   let quoteCount = 0;
-  function sharedQuote(input) {
+  const quoteConcurrency = holdersEnabled ? 4 : 1;
+  function sharedQuote(discordId, input) {
     const cursor = input.historyBefore || '';
     const now = Date.now();
-    if (quoteWork && quoteWork.expiresAt > now) {
-      if (quoteWork.cursor === cursor) return quoteWork.promise;
-      if (quoteWork.expiresAt === Infinity) return null;
+    for (const [id, work] of quotes) {
+      if (work.expiresAt <= now) quotes.delete(id);
     }
+    const prior = quotes.get(discordId);
+    if (prior?.cursor === cursor) return prior.promise;
+    if (prior?.expiresAt === Infinity) return null;
+    const running = [...quotes.values()].filter((work) => work.expiresAt === Infinity);
+    if (running.length >= quoteConcurrency) return null;
     const work = { cursor, expiresAt: Infinity };
-    work.promise = Promise.resolve().then(() => quote(guildId, adminId, input));
-    quoteWork = work;
+    work.promise = Promise.resolve().then(() => quote(guildId, discordId, input));
+    quotes.set(discordId, work);
     work.promise.then(
       () => { work.expiresAt = Date.now() + 1250; },
-      () => { if (quoteWork === work) quoteWork = undefined; }
+      () => { if (quotes.get(discordId) === work) quotes.delete(discordId); }
     );
     return work.promise;
   }
@@ -105,7 +111,11 @@ async function startClaimPortalApi({ pool, quote, execute, status, guildId, env 
       }
       let input;
       try { input = JSON.parse(body); } catch { return reply(400); }
-      if (input?.discordId !== adminId) {
+      // UglyDex authenticates the caller and checks current on-chain holdings
+      // before signing. Keep the configured owner restriction during preview.
+      const discordId = input?.discordId;
+      if (typeof discordId !== 'string' || !identity.test(discordId) ||
+          (discordId !== adminId && !holdersEnabled)) {
         console.warn('Claim API caller identity rejected');
         return reply(403);
       }
@@ -137,7 +147,7 @@ async function startClaimPortalApi({ pool, quote, execute, status, guildId, env 
       );
       if (!nonce.rowCount) return reply(403);
       const command = { requestId: input.requestId, confirmed: input.confirmed, historyBefore: input.historyBefore };
-      const operation = action === 'quote' ? sharedQuote(command) : handlers[action](guildId, adminId, command);
+      const operation = action === 'quote' ? sharedQuote(discordId, command) : handlers[action](guildId, discordId, command);
       if (!operation) return reply(429);
       const result = await operation;
       if (Buffer.byteLength(JSON.stringify(result)) > maximumResponseBytes) return reply(503);
