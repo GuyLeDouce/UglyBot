@@ -42,7 +42,12 @@ async function run() {
   let executions = 0;
   const server = await startClaimPortalApi({
     pool, guildId: guild, env,
-    quote: async (g, d) => { assert.equal(g, guild); assert.equal(d, admin); return { claimableAmount: 10 }; },
+    quote: async (g, d) => {
+      assert.equal(g, guild);
+      assert.equal(d, admin);
+      await new Promise((done) => setTimeout(done, 5100));
+      return { claimableAmount: 10 };
+    },
     execute: async () => { executions++; return { status: 'completed' }; },
   });
   try {
