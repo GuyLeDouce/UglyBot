@@ -53,6 +53,25 @@ async function startClaimPortalApi({ pool, quote, execute, status, guildId, env 
   const handlers = { quote, execute, status };
   const active = new Set();
   const nextAllowed = new Map();
+  let quoteWork;
+  let quoteMinute = 0;
+  let quoteCount = 0;
+  function sharedQuote(input) {
+    const cursor = input.historyBefore || '';
+    const now = Date.now();
+    if (quoteWork && quoteWork.expiresAt > now) {
+      if (quoteWork.cursor === cursor) return quoteWork.promise;
+      if (quoteWork.expiresAt === Infinity) return null;
+    }
+    const work = { cursor, expiresAt: Infinity };
+    work.promise = Promise.resolve().then(() => quote(guildId, adminId, input));
+    quoteWork = work;
+    work.promise.then(
+      () => { work.expiresAt = Date.now() + 1250; },
+      () => { if (quoteWork === work) quoteWork = undefined; }
+    );
+    return work.promise;
+  }
   const server = createServer({ requestTimeout: 6000, headersTimeout: 5000, maxHeaderSize: 4096 }, async (req, res) => {
     const reply = (status, body = {}) => {
       const json = JSON.stringify(body);
@@ -98,17 +117,29 @@ async function startClaimPortalApi({ pool, quote, execute, status, guildId, env 
         (action !== 'quote' && !requestIdPattern.test(input.requestId ?? '')) ||
         (action === 'execute' && !confirmationPattern.test(input.confirmed ?? ''))
       ) return reply(400);
-      if (active.has(action) || now < (nextAllowed.get(action) ?? 0)) return reply(429);
-      active.add(action);
-      reading = true;
-      nextAllowed.set(action, now + 1250);
+      if (action === 'quote') {
+        const minute = Math.floor(now / 60_000);
+        if (minute !== quoteMinute) {
+          quoteMinute = minute;
+          quoteCount = 0;
+        }
+        if (++quoteCount > 30) return reply(429);
+      } else {
+        if (active.has(action) || now < (nextAllowed.get(action) ?? 0)) return reply(429);
+        active.add(action);
+        reading = true;
+        nextAllowed.set(action, now + 1250);
+      }
       await pool.query('DELETE FROM claim_portal_nonces WHERE expires_at < NOW()');
       const nonce = await pool.query(
         'INSERT INTO claim_portal_nonces (nonce, expires_at) VALUES ($1, $2) ON CONFLICT DO NOTHING',
         [req.headers['x-claim-nonce'], new Date(Number(req.headers['x-claim-timestamp']) + skew + 1000)]
       );
       if (!nonce.rowCount) return reply(403);
-      const result = await handlers[action](guildId, adminId, { requestId: input.requestId, confirmed: input.confirmed, historyBefore: input.historyBefore });
+      const command = { requestId: input.requestId, confirmed: input.confirmed, historyBefore: input.historyBefore };
+      const operation = action === 'quote' ? sharedQuote(command) : handlers[action](guildId, adminId, command);
+      if (!operation) return reply(429);
+      const result = await operation;
       if (Buffer.byteLength(JSON.stringify(result)) > maximumResponseBytes) return reply(503);
       return reply(200, result);
     } catch (error) {
