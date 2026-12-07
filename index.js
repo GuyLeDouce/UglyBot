@@ -799,7 +799,8 @@ async function ensureMarketplaceSchema() {
 ensureHoldersSchema().catch(e => console.error('Holders schema error:', e.message));
 ensureTeamSchema().catch(e => console.error('Team schema error:', e.message));
 ensurePointsSchema().catch(e => console.error('Points schema error:', e.message));
-ensureClaimsSchema().catch(e => console.error('Claims schema error:', e.message));
+const claimsSchemaReady = ensureClaimsSchema();
+claimsSchemaReady.catch(e => console.error('Claims schema error:', e.message));
 ensureMarketplaceSchema().catch(e => console.error('Marketplace schema error:', e.message));
 marketplaceCommand.ensureMarketplaceTables({ marketplacePool: prizesPool }).catch(e => console.error('Malformed marketplace schema error:', e.message));
 mawEvent.ensureMawTables({ mawPool: prizesPool }).catch(e => console.error('Maw schema error:', e.message));
@@ -4805,7 +4806,7 @@ function calculatePassiveClaimTotals(nftEntries, payoutAmount) {
   };
 }
 
-async function getStoredNftClaimStates(guildId, nftEntries) {
+async function getStoredNftClaimStates(guildId, nftEntries, connection = claimsPool) {
   const tokenIdsByContract = new Map();
   for (const entry of nftEntries) {
     const chain = normalizeNftChain(entry.chain) || DEFAULT_NFT_CHAIN;
@@ -4821,7 +4822,7 @@ async function getStoredNftClaimStates(guildId, nftEntries) {
   const out = new Map();
   await Promise.all(
     [...tokenIdsByContract.values()].map(async ({ chain, contractAddress, tokenIds }) => {
-      const { rows } = await claimsPool.query(
+      const { rows } = await connection.query(
         `WITH normal_claims AS (
            SELECT
              COALESCE(NULLIF(chain, ''), 'ethereum') AS chain,
@@ -4927,7 +4928,7 @@ async function markPassiveClaimAttemptFailed(claimAttemptId, status = 'failed') 
   );
 }
 
-async function getPassiveClaimQuote(guildId, links, settings) {
+async function getPassiveClaimQuote(guildId, links, settings, calculationTime) {
   const payoutType = settings?.payout_type === 'per_nft' ? 'per_nft' : 'per_up';
   const payoutAmount = Number(settings?.payout_amount || 0);
   const linkMap = new Map();
@@ -4947,7 +4948,7 @@ async function getPassiveClaimQuote(guildId, links, settings) {
     const key = collectionKey(r.chain, r.contract_address);
     if (!key) continue;
     const existing = contractMap.get(key);
-    const rewardStartAt = validRewardBaselineDate(r.created_at) || null;
+    const rewardStartAt = validRewardBaselineDate(r.created_at, calculationTime) || null;
     if (existing) {
       if (
         rewardStartAt &&
@@ -4994,7 +4995,7 @@ async function getPassiveClaimQuote(guildId, links, settings) {
           tokenId: String(tokenId),
           walletAddress: link.wallet_address,
           verified: Boolean(link.verified),
-          rewardStartAt: passiveRewardStartDate(rewardStartAt),
+          rewardStartAt: passiveRewardStartDate(rewardStartAt, calculationTime),
           unitValue: payoutType === 'per_nft' ? 1 : 0,
         });
       }
@@ -5057,7 +5058,7 @@ async function getPassiveClaimQuote(guildId, links, settings) {
   }
 
   const stateByNft = await getStoredNftClaimStates(guildId, eligibleNftEntries);
-  const now = new Date();
+  const now = calculationTime || new Date();
 
   for (const entry of eligibleNftEntries) {
     const state = stateByNft.get(nftClaimKey(entry.chain, entry.contractAddress, entry.tokenId));
@@ -5067,10 +5068,12 @@ async function getPassiveClaimQuote(guildId, links, settings) {
     }
     const elapsedMs = Math.max(0, now.getTime() - lastClaimedAt.getTime());
     entry.elapsedMs = elapsedMs;
+    entry.lastClaimedAt = state?.last_claimed_at || null;
   }
   const totals = calculatePassiveClaimTotals(eligibleNftEntries, payoutAmount);
 
   return {
+    quotedAt: now.toISOString(),
     payoutType,
     payoutAmount,
     nftEntries: eligibleNftEntries,
@@ -5081,6 +5084,172 @@ async function getPassiveClaimQuote(guildId, links, settings) {
     baseAmount: totals.baseAmount,
     unverifiedPenaltyAmount: totals.unverifiedPenaltyAmount,
     claimableAmount: totals.claimableAmount,
+  };
+}
+
+const guardedClaimsEnabled = process.env.CHARM_CLAIM_GUARDED_ENGINE_ENABLED === '1';
+const webClaimsEnabled = guardedClaimsEnabled && process.env.CHARM_CLAIM_LIVE_ENABLED === '1';
+const passiveClaimLedger = require('./modules/passive-claim-ledger');
+const guardedClaimsReady = guardedClaimsEnabled
+  ? claimsSchemaReady.then(() => passiveClaimLedger.ensurePassiveClaimLedger(claimsPool))
+  : claimsSchemaReady;
+guardedClaimsReady.catch(() => console.error('Guarded passive claim storage is unavailable'));
+
+async function passiveClaimInputs(guildId, discordId) {
+  const [links, configured] = await Promise.all([getWalletLinks(guildId, discordId), getGuildSettings(guildId)]);
+  return { links, settings: configured || { payout_type: 'per_up', payout_amount: 1 } };
+}
+
+async function guardedClaimRecipient(guildId, discordId, links, settings) {
+  if (!links.length || !settings.drip_api_key || !settings.drip_realm_id || !settings.currency_id) return null;
+  const direct = await searchDripMembers(settings.drip_realm_id, 'discord', discordId, settings);
+  if (new Set(direct.map((item) => item.id).filter(Boolean)).size > 1) return null;
+  let member = direct.find((item) => item.id);
+  if (!member) {
+    const account = await findDripAccountByDiscordId(discordId, settings);
+    if (!account) return null;
+    const matches = await searchDripMembers(settings.drip_realm_id, 'drip-id', account, settings);
+    if (new Set(matches.map((item) => item.id).filter(Boolean)).size !== 1) return null;
+    member = matches.find((item) => item.id);
+  }
+  if (!member?.id) return null;
+  const candidateIds = collectDripMemberIdCandidates(member);
+  const stored = links.map((row) => normalizeDripMemberId(row.drip_member_id)).filter(Boolean);
+  return stored.every((id) => candidateIds.includes(id)) ? String(member.id) : null;
+}
+
+function guardedClaimPayout(recipient, amount, settings) {
+  return awardDripPoints(settings.drip_realm_id, [recipient], amount, settings.currency_id, settings, {
+    guardedPassiveClaim: true,
+  });
+}
+
+async function awardGuardedPassiveClaim(recipient, amount, settings) {
+  const sender = resolveConfiguredDripSenderMemberId();
+  if (!sender || sender === recipient || sender === DISCORD_CLIENT_ID || !Number.isSafeInteger(amount) || amount <= 0) {
+    return { rejected: true };
+  }
+  const realm = encodeURIComponent(settings.drip_realm_id);
+  const url = `https://api.drip.re/api/v1/realms/${realm}/members/${encodeURIComponent(sender)}/transfer`;
+  const response = await postDripTransfer(url, settings, {
+    amount, recipientId: recipient, currencyId: String(settings.currency_id),
+  }, { timeout: 15000, size: 65536, redirect: 'error' });
+  if (!response.ok) {
+    response.body?.destroy?.();
+    if ([400, 401, 403, 404, 422, 429].includes(response.status)) return { rejected: true };
+    throw new Error('DRIP outcome requires reconciliation');
+  }
+  if (response.status === 202) {
+    response.body?.destroy?.();
+    throw new Error('DRIP accepted the transfer without confirming it');
+  }
+  const payload = await response.json();
+  const receipt = payload?.data || payload;
+  if (
+    payload?.error || payload?.success === false || receipt?.error || receipt?.success === false ||
+    (receipt?.amount != null && receipt.amount !== amount) ||
+    receipt?.senderId !== sender || receipt?.recipientId !== recipient ||
+    receipt?.currencyId !== String(settings.currency_id) ||
+    !Number.isFinite(receipt?.balance)
+  ) throw new Error('DRIP receipt requires reconciliation');
+  const reference = receipt.transactionId;
+  return { reference: typeof reference === 'string' && reference.length <= 200 ? reference : null };
+}
+
+async function guardedClaimReceipt({ guildId, discordId, quote, operation }) {
+  const settings = await getGuildSettings(guildId);
+  const channelId = settings?.receipt_channel_id || RECEIPT_CHANNEL_ID;
+  if (!channelId) return;
+  const guild = client.guilds.cache.get(guildId) || await client.guilds.fetch(guildId);
+  const channel = await guild.channels.fetch(channelId);
+  if (!channel?.isTextBased()) return;
+  const via = operation.source === 'uglydex' ? 'UglyDex' : 'Discord';
+  const message = await channel.send({
+    content: [
+      '🧾 Claim Receipt', `User: <@${discordId}>`, `Claimed via ${via}`,
+      `Earning Basis: ${formatNumber(quote.totalUnits)} ${quote.payoutType === 'per_nft' ? 'eligible NFTs' : getPointsLabel(settings)}`,
+      `Accrued Reward: **${quote.baseAmount} $CHARM**`,
+      `DRIP verification adjustment: -${quote.unverifiedPenaltyAmount} $CHARM`,
+      `Claimed NFTs: ${quote.totalNfts}`, `Reward: **${quote.claimableAmount} $CHARM**`,
+      `Reference: ${operation.id}`,
+    ].join('\n'),
+    allowedMentions: { parse: [] },
+  });
+  await claimsPool.query(
+    'UPDATE claim_events SET receipt_channel_id = $2, receipt_message_id = $3 WHERE passive_operation_id = $1',
+    [operation.id, channel.id, message.id]
+  );
+}
+
+const passiveClaimService = require('./modules/passive-claim-service').createPassiveClaimService({
+  pool: claimsPool, inputs: passiveClaimInputs, calculate: getPassiveClaimQuote,
+  recipientFor: guardedClaimRecipient, payout: guardedClaimPayout,
+  readClaimStates: getStoredNftClaimStates, nftKey: nftClaimKey, postReceipt: guardedClaimReceipt,
+  confirmationSecret: process.env.CHARM_CLAIM_SHARED_SECRET,
+  senderId: resolveConfiguredDripSenderMemberId,
+});
+
+async function getClaimPortalQuote(guildId, discordId, { historyBefore } = {}) {
+  await guardedClaimsReady;
+  const { links, settings } = await passiveClaimInputs(guildId, discordId);
+  const quote = await getPassiveClaimQuote(guildId, links, settings);
+  const collectionNames = new Map((await getHolderCollections(guildId))
+    .map((item) => [collectionKey(item.chain, item.contract_address), item.name]));
+  const collections = new Map();
+  for (const nft of quote.nftEntries) {
+    const key = collectionKey(nft.chain, nft.contractAddress);
+    const group = collections.get(key) || {
+      key, name: collectionNames.get(key) || labelForContract(nft.contractAddress, nft.chain),
+      count: 0, units: 0, dailyRate: 0, accrued: 0,
+    };
+    group.count++;
+    group.units += nft.unitValue;
+    group.dailyRate += nft.unitValue * quote.payoutAmount;
+    group.accrued += nft.claimableAmount;
+    collections.set(key, group);
+    nft.collectionName = group.name;
+  }
+  const confirmation = webClaimsEnabled
+    ? await passiveClaimService.confirmation(guildId, discordId, links, settings, quote).catch(() => null)
+    : null;
+  const history = await claimsPool.query(
+    `SELECT id::text, amount::text, nft_count, created_at, receipt_channel_id, receipt_message_id,
+      to_jsonb(claim_events)->>'source' AS source
+     FROM claim_events
+     WHERE guild_id = $1 AND discord_id = $2 AND ($3::bigint IS NULL OR id < $3::bigint)
+     ORDER BY id DESC LIMIT 51`,
+    [guildId, discordId, historyBefore || null]
+  );
+  return {
+    quotedAt: quote.quotedAt || new Date().toISOString(),
+    walletCount: new Set(links.map((row) => normalizeEthAddress(row.wallet_address)).filter(Boolean)).size,
+    payoutConfigured: Boolean(settings.drip_api_key && settings.drip_realm_id && settings.currency_id),
+    webClaimsEnabled, confirmation,
+    dailyRate: quote.totalUnits * quote.payoutAmount,
+    payoutType: quote.payoutType,
+    payoutAmount: quote.payoutAmount,
+    pointsLabel: getPointsLabel(settings),
+    totalNfts: quote.totalNfts,
+    totalUnits: quote.totalUnits,
+    baseAmount: quote.baseAmount,
+    unverifiedPenaltyAmount: quote.unverifiedPenaltyAmount,
+    claimableAmount: quote.claimableAmount,
+    partialScoring: quote.scoringErrors.length > 0,
+    collections: [...collections.values()],
+    nfts: quote.nftEntries.map(({ chain, contractAddress, tokenId, unitValue, elapsedMs, claimableAmount, rewardStartAt, lastClaimedAt, collectionName }) => ({
+      chain, contractAddress, tokenId, unitValue, elapsedMs, claimableAmount, rewardStartAt, lastClaimedAt, collectionName,
+    })),
+    history: history.rows.slice(0, 50).map((row) => ({
+      id: row.id,
+      amount: row.amount,
+      nftCount: row.nft_count,
+      date: row.created_at,
+      source: row.source,
+      receipt: row.receipt_channel_id && row.receipt_message_id
+        ? `https://discord.com/channels/${guildId}/${row.receipt_channel_id}/${row.receipt_message_id}`
+        : null,
+    })),
+    hasOlderHistory: history.rows.length > 50,
   };
 }
 
@@ -6947,7 +7116,22 @@ function resolveConfiguredDripSenderMemberId() {
   return normalizeDripMemberId(DRIP_SENDER_ID) || normalizeDripMemberId(DEFAULT_DRIP_MEMBER_SENDER_ID) || null;
 }
 
+function postDripTransfer(url, settings, payload, options = {}) {
+  return fetchWithTimeout(url, {
+    timeoutMs: 15000,
+    headers: buildDripHeaders(settings, true),
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+    ...options,
+  });
+}
+
 async function awardDripPoints(realmId, memberIds, tokens, currencyId, settings, options = {}) {
+  if (options.guardedPassiveClaim === true) {
+    if (!Array.isArray(memberIds) || memberIds.length !== 1) return { rejected: true };
+    return awardGuardedPassiveClaim(memberIds[0], tokens, settings);
+  }
+
   // Opt-in only: preserve all legacy callers and their original fallback behavior.
   // Mad Libs must not try currency-less payloads or another route after a failed debit.
   if (options.madlibStrictTransfer === true) {
@@ -7037,12 +7221,7 @@ async function awardDripPoints(realmId, memberIds, tokens, currencyId, settings,
             recipientId,
             payload,
           });
-          const res = await fetchWithTimeout(url, {
-            timeoutMs: 15000,
-            headers: buildDripHeaders(settings, true),
-            method: 'PATCH',
-            body: JSON.stringify(payload),
-          });
+          const res = await postDripTransfer(url, settings, payload);
           if (res.ok) {
             const data = await res.json().catch(() => ({}));
             return {
@@ -7424,6 +7603,28 @@ async function handleClaimCalculation(interaction) {
 
 async function handleClaim(interaction) {
   const guildId = interaction.guild.id;
+  if (guardedClaimsEnabled) {
+    let content = 'We could not process your claim right now. Please check with staff before retrying.';
+    try {
+      await guardedClaimsReady;
+      const result = await passiveClaimService.execute({
+        guildId, discordId: interaction.user.id, source: 'discord', requestId: interaction.id,
+      });
+      if (result.status === 'completed') content = `🧾 Claim Receipt\nClaimed NFTs: ${result.nftCount}\nReward: **${result.amount} $CHARM**\nReference: ${result.id}`;
+      if (result.status === 'empty') content = claimUnavailableMessage(result.quote);
+      if (result.status === 'connection_required') content = 'Your wallet and DRIP account must be connected to claim. Use Holder Verification or ask staff to review your links.';
+      if (result.status === 'conflict') content = 'Some of these NFT rewards are already being processed or the quote has changed. Check your claim status with staff.';
+      if (result.status === 'failed') content = 'DRIP declined the request. Your NFT rewards remain available.';
+      if (result.id && ['reserved', 'processing', 'reconciliation', 'paid'].includes(result.status)) {
+        content = `Your claim requires a status check before it can be retried. Reference: ${result.id}`;
+      }
+    } catch {
+      console.warn('Guarded passive claim could not finish');
+    }
+    await respondInteraction(interaction, { content, flags: 64 });
+    return;
+  }
+
   const links = await getWalletLinks(guildId, interaction.user.id);
   const walletAddresses = links.map((x) => x.wallet_address).filter(Boolean);
   if (!walletAddresses.length) {
@@ -11061,6 +11262,23 @@ client.on('messageCreate', async (message) => {
 });
 // ===== LOGIN =====
 client.login(DISCORD_TOKEN);
+
+require('./modules/claim-portal-api').startClaimPortalApi({
+  pool: claimsPool,
+  guildId: GUILD_ID,
+  quote: getClaimPortalQuote,
+  execute: async (guildId, discordId, input) => {
+    if (!webClaimsEnabled) return { status: 'disabled' };
+    await guardedClaimsReady;
+    return passiveClaimService.execute({ guildId, discordId, source: 'uglydex', ...input });
+  },
+  status: async (guildId, discordId, input) => {
+    if (!guardedClaimsEnabled) return null;
+    await guardedClaimsReady;
+    return passiveClaimService.status(guildId, discordId, input.requestId);
+  },
+}).catch(() => console.error('Claim portal startup failed'));
+
 // ===== Helper funcs (metadata) =====
 async function getNftMetadataAlchemy(tokenId, contractAddress = SQUIGS_CONTRACT, chain = DEFAULT_NFT_CHAIN) {
   if (!ALCHEMY_API_KEY) throw new Error('Alchemy API key is not configured.');
