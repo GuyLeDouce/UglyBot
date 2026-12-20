@@ -814,7 +814,9 @@ async function setWalletLink(guildId, discordId, walletAddress, verified = false
        VALUES ($1, $2, $3, $4, $5)
        ON CONFLICT (guild_id, discord_id, wallet_address) DO UPDATE
        SET verified = wallet_links.verified OR EXCLUDED.verified,
-           drip_member_id = COALESCE(NULLIF(TRIM(EXCLUDED.drip_member_id), ''), NULLIF(TRIM(wallet_links.drip_member_id), '')),
+           drip_member_id = CASE WHEN NOT wallet_links.verified AND EXCLUDED.verified
+             THEN NULLIF(TRIM(EXCLUDED.drip_member_id), '')
+             ELSE COALESCE(NULLIF(TRIM(EXCLUDED.drip_member_id), ''), NULLIF(TRIM(wallet_links.drip_member_id), '')) END,
            updated_at = NOW()`,
       [guildId, discordId, walletAddress, verified, dripMemberId]
     );
@@ -846,57 +848,23 @@ async function getWalletLinks(guildId, discordId) {
   return rows;
 }
 
+const { lookupDripId, dripReply } = require('./dripLookup');
+
 async function getUserDripIdForDisplay(guildId, discordId) {
-  const links = await getWalletLinks(guildId, discordId);
-  const storedIds = collectUniqueDripMemberIds(links.map((x) => x?.drip_member_id));
-  if (storedIds.length) {
-    return {
-      dripMemberId: storedIds[0],
-      additionalDripMemberIds: storedIds.slice(1),
-      source: 'stored',
-      reason: null,
-    };
-  }
-
-  const settings = await getGuildSettings(guildId);
-  if (!settings?.drip_api_key || !settings?.drip_realm_id) {
-    return {
-      dripMemberId: null,
-      additionalDripMemberIds: [],
-      source: null,
-      reason: 'No DRIP ID is stored for your account yet, and DRIP lookup is not configured for this server.',
-    };
-  }
-
   try {
-    const resolved = await resolveDripMemberForDiscordUser(
-      settings.drip_realm_id,
-      discordId,
-      null,
-      settings
-    );
-    const resolvedIds = collectDripMemberIdCandidates(resolved?.member || null);
-    if (resolvedIds.length) {
-      return {
-        dripMemberId: resolvedIds[0],
-        additionalDripMemberIds: resolvedIds.slice(1),
-        source: resolved?.source || 'drip',
-        reason: null,
-      };
-    }
-    return {
-      dripMemberId: null,
-      additionalDripMemberIds: [],
-      source: null,
-      reason: 'I could not find a DRIP ID for your Discord account in this server\'s DRIP realm.',
-    };
-  } catch (err) {
-    return {
-      dripMemberId: null,
-      additionalDripMemberIds: [],
-      source: null,
-      reason: `DRIP lookup is temporarily unavailable: ${String(err?.message || err || '').slice(0, 180)}`,
-    };
+    const links = await getWalletLinks(guildId, discordId);
+    return await lookupDripId(links, discordId, async (id) => {
+      const settings = await getGuildSettings(guildId);
+      if (!settings?.drip_api_key || !settings?.drip_realm_id) return null;
+      const [base] = dripRealmBaseUrls(settings.drip_realm_id);
+      const params = new URLSearchParams({ type: 'discord-id', values: id, limit: '100', page: '1' });
+      const response = await fetchWithTimeout(base + '/members/search?' + params, {
+        timeoutMs: 10000, headers: buildDripHeaders(settings),
+      });
+      return response.ok ? response.json() : null;
+    });
+  } catch {
+    return { status: 'unavailable' };
   }
 }
 
@@ -1039,7 +1007,7 @@ function buildSlashCommands() {
       .toJSON(),
     new SlashCommandBuilder()
       .setName('mydrip')
-      .setDescription('Privately show your saved DRIP ID')
+      .setDescription('Privately find your DRIP ID for UglyDex')
       .toJSON(),
     new SlashCommandBuilder()
       .setName('dripid')
@@ -5943,9 +5911,9 @@ function isDripRecipientRealmMismatch(status, body) {
 async function searchDripMembers(realmId, type, value, settings) {
   const typeCandidates =
     type === 'discord' || type === 'discord-id'
-      ? ['discord', 'discord-id']
+      ? ['discord-id', 'discord']
       : [type];
-  const valueParamCandidates = ['value', 'values'];
+  const valueParamCandidates = ['values', 'value'];
   const baseUrls = dripRealmBaseUrls(realmId);
   let saw404 = false;
   const errors = [];
@@ -5959,7 +5927,9 @@ async function searchDripMembers(realmId, type, value, settings) {
       const res = await fetchWithTimeout(url, { timeoutMs: 15000, headers: buildDripHeaders(settings) });
       if (res.ok) {
         const data = await res.json().catch(() => ({}));
-        return Array.isArray(data?.data) ? data.data : [];
+        if (!Array.isArray(data?.data) || (data.meta?.totalPages ?? 1) > 1)
+          throw new Error('Incomplete DRIP search result');
+        return data.data;
       }
       if (res.status === 404) {
         saw404 = true;
@@ -6080,15 +6050,6 @@ function collectDripMemberIdCandidates(memberLike, fallbackId = null) {
   ]);
 }
 
-function sameDripMember(a, b) {
-  const left = new Set(collectDripMemberIdCandidates(a));
-  const right = new Set(collectDripMemberIdCandidates(b));
-  for (const id of left) {
-    if (right.has(id)) return true;
-  }
-  return false;
-}
-
 async function verifyWalletViaDrip(realmId, discordId, walletAddress, settings) {
   const out = {
     verified: false,
@@ -6104,10 +6065,13 @@ async function verifyWalletViaDrip(realmId, discordId, walletAddress, settings) 
       searchDripMembers(realmId, 'wallet', walletAddress, settings),
     ]);
 
+    if (discordMatches.length > 1 || walletMatches.length > 1) {
+      out.conflict = true;
+      out.reason = 'Multiple DRIP accounts matched. Please ask Squigs support to review your wallet links.';
+      return out;
+    }
     const discordMember = discordMatches[0] || null;
     const walletMember = walletMatches[0] || null;
-    const dripMemberId = discordMember?.id || walletMember?.id || null;
-    out.dripMemberId = dripMemberId;
 
     if (!discordMember) {
       out.reason = 'Your Discord account is not linked to a DRIP member in this realm.';
@@ -6117,11 +6081,13 @@ async function verifyWalletViaDrip(realmId, discordId, walletAddress, settings) 
       out.reason = 'This wallet is not linked to your DRIP member in this realm.';
       return out;
     }
-    if (!sameDripMember(discordMember, walletMember)) {
+    if (!discordMember.id || discordMember.id !== walletMember.id) {
+      out.conflict = true;
       out.reason = 'DRIP found your Discord profile and wallet, but they do not match the same member.';
       return out;
     }
 
+    out.dripMemberId = discordMember.id;
     out.verified = true;
     out.reason = 'DRIP confirmed that this wallet matches your profile.';
     return out;
@@ -6353,7 +6319,7 @@ async function bootstrapDripCredentialVerification(realmId, discordId, walletAdd
 async function verifyOrBootstrapWalletViaDrip(realmId, discordId, walletAddress, settings, options = {}) {
   const existingVerified = Boolean(options.existingVerified);
   const live = await verifyWalletViaDrip(realmId, discordId, walletAddress, settings);
-  if (live.verified) return live;
+  if (live.verified || live.conflict) return live;
 
   const temporaryUnavailable = /temporarily unavailable/i.test(String(live.reason || ''));
   if (temporaryUnavailable) return live;
@@ -6376,9 +6342,12 @@ async function verifyOrBootstrapWalletViaDrip(realmId, discordId, walletAddress,
       options
     );
     if (bootstrap.ok) {
+      // A successful transfer does not establish that the two credentials match.
+      const confirmed = await verifyWalletViaDrip(realmId, discordId, walletAddress, settings);
+      if (confirmed.conflict) return confirmed;
       return {
         verified: true,
-        dripMemberId: live.dripMemberId || options.existingDripMemberId || null,
+        dripMemberId: confirmed.verified ? confirmed.dripMemberId : null,
         reason: bootstrap.reason,
         bootstrap,
       };
@@ -6537,18 +6506,14 @@ async function refreshLinkedWalletVerification(guild, guildId, discordId, links,
     return {
       walletAddress,
       verified: Boolean(result.verified),
-      dripMemberId: result.dripMemberId || link.drip_member_id || null,
+      dripMemberId: result.dripMemberId || (link.verified ? link.drip_member_id : null),
       reason: result.reason,
       existingVerified: Boolean(link.verified),
       temporaryUnavailable: /temporarily unavailable/i.test(String(result.reason || '')),
     };
   });
 
-  let primaryDripMemberId = null;
   for (const check of checks) {
-    if (check.verified && check.dripMemberId && !primaryDripMemberId) {
-      primaryDripMemberId = check.dripMemberId;
-    }
     if (!normalizeEthAddress(check.walletAddress)) continue;
 
     if (check.temporaryUnavailable) {
@@ -6575,19 +6540,7 @@ async function refreshLinkedWalletVerification(guild, guildId, discordId, links,
     );
   }
 
-  let refreshedLinks = await getWalletLinks(guildId, discordId);
-  if (primaryDripMemberId) {
-    for (const row of refreshedLinks) {
-      await setWalletLink(
-        guildId,
-        discordId,
-        row.wallet_address,
-        Boolean(row.verified),
-        row.drip_member_id || primaryDripMemberId
-      );
-    }
-    refreshedLinks = await getWalletLinks(guildId, discordId);
-  }
+  const refreshedLinks = await getWalletLinks(guildId, discordId);
 
   const verifiedCount = checks.filter((x) => x.verified).length;
   const unavailableCount = checks.filter((x) => x.temporaryUnavailable).length;
@@ -8024,45 +7977,12 @@ client.on('interactionCreate', async (interaction) => {
         return;
       }
 
-      if (interaction.commandName === 'mydrip') {
-        await interaction.deferReply({ flags: 64 });
-        const links = await getWalletLinks(interaction.guild.id, interaction.user.id);
-        const dripMemberId = collectUniqueDripMemberIds(links.map((link) => link?.drip_member_id))[0];
-        await interaction.editReply({
-          content: dripMemberId
-            ? `Your DRIP ID: \`${dripMemberId}\``
-            : 'No DRIP ID is saved for you yet. Go to <#1524077509384212583> and claim your free $CHARM, then hit **Refresh Verification** in <#1476967108062740622> and try `/mydrip` again.',
-          allowedMentions: { parse: [] },
-        });
-        return;
-      }
-
-      if (interaction.commandName === 'dripid') {
+      if (interaction.commandName === 'mydrip' || interaction.commandName === 'dripid') {
         await interaction.deferReply({ flags: 64 });
         const result = await getUserDripIdForDisplay(interaction.guild.id, interaction.user.id);
-
-        if (!result.dripMemberId) {
-          await interaction.editReply({
-            content:
-              `${result.reason || 'No DRIP ID was found for your account.'}\n\n` +
-              `If you expected one, connect or verify your wallet through DRIP and then try \`/dripid\` again.`
-          });
-          return;
-        }
-
-        const extraLine = result.additionalDripMemberIds?.length
-          ? `\nAdditional stored DRIP IDs found:\n${result.additionalDripMemberIds.map((id) => `\`${id}\``).join('\n')}`
-          : '';
-        const sourceLine = result.source === 'stored'
-          ? 'Source: stored wallet link.'
-          : 'Source: DRIP lookup for your Discord account.';
-
         await interaction.editReply({
-          content:
-            `Your DRIP ID:\n` +
-            `\`\`\`\n${result.dripMemberId}\n\`\`\`\n` +
-            `Copy this value exactly when asked for your DRIP ID.\n` +
-            `${sourceLine}${extraLine}`
+          content: dripReply(result),
+          allowedMentions: { parse: [] },
         });
         return;
       }
