@@ -11216,6 +11216,18 @@ async function miracle(guildId, discordId, input) {
   const { links, settings } = await passiveClaimInputs(guildId, discordId);
   const recipient = await guardedClaimRecipient(guildId, discordId, links, settings);
   if (!recipient) return 'connect';
+  const readBalance = async () => {
+    let timer;
+    try {
+      return await Promise.race([
+        getDripMemberCurrencyBalance(settings.drip_realm_id, [recipient], settings.currency_id, settings),
+        new Promise(resolve => { timer = setTimeout(() => resolve(null), 6000); }),
+      ]);
+    } catch { return null; }
+    finally { clearTimeout(timer); }
+  };
+  const before = await readBalance();
+  if (!Number.isFinite(before)) return 'retry';
   const key = input.requestId;
   const reservation = await claimsPool.query(
     `INSERT INTO christmas_miracle_2026 (collector,discord,recipient)
@@ -11233,7 +11245,12 @@ async function miracle(guildId, discordId, input) {
       return 'retry';
     }
     await claimsPool.query('UPDATE christmas_miracle_2026 SET paid_at=now(), receipt=$2 WHERE collector=$1', [key, result.reference]);
-    return 'paid';
+    let after = await readBalance();
+    if (after === before) {
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      after = await readBalance();
+    }
+    return Number.isFinite(after) ? { before, after } : 'paid';
   } catch {
     console.warn('Christmas gift needs reconciliation', key);
     return 'pending';
