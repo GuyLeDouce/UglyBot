@@ -11200,7 +11200,48 @@ client.on('messageCreate', async (message) => {
 // ===== LOGIN =====
 client.login(DISCORD_TOKEN);
 
+const miracleDeadline = Date.parse('2027-01-01T13:23:27Z');
+async function miracleStatus(guildId, discordId, { requestId }, recipient = null) {
+  if (Date.now() >= miracleDeadline) return 'expired';
+  const result = await claimsPool.query(
+    'SELECT paid_at FROM christmas_miracle_2026 WHERE collector=$1 OR discord=$2 OR recipient=$3',
+    [requestId, discordId, recipient]);
+  return result.rows.length ? (result.rows.some(row => row.paid_at) ? 'paid' : 'pending') : 'ready';
+}
+
+async function miracle(guildId, discordId, input) {
+  if (!webClaimsEnabled) return 'retry';
+  const status = await miracleStatus(guildId, discordId, input);
+  if (status !== 'ready') return status;
+  const { links, settings } = await passiveClaimInputs(guildId, discordId);
+  const recipient = await guardedClaimRecipient(guildId, discordId, links, settings);
+  if (!recipient) return 'connect';
+  const key = input.requestId;
+  const reservation = await claimsPool.query(
+    `INSERT INTO christmas_miracle_2026 (collector,discord,recipient)
+     SELECT $1,$2,$3 WHERE clock_timestamp() < $4::timestamptz ON CONFLICT DO NOTHING`,
+    [key, discordId, recipient, new Date(miracleDeadline)]);
+  if (!reservation.rowCount) return miracleStatus(guildId, discordId, input, recipient);
+  try {
+    if (Date.now() >= miracleDeadline) {
+      await claimsPool.query('DELETE FROM christmas_miracle_2026 WHERE collector=$1 AND paid_at IS NULL', [key]);
+      return 'expired';
+    }
+    const result = await guardedClaimPayout(recipient, 5000, settings);
+    if (result.rejected) {
+      await claimsPool.query('DELETE FROM christmas_miracle_2026 WHERE collector=$1 AND paid_at IS NULL', [key]);
+      return 'retry';
+    }
+    await claimsPool.query('UPDATE christmas_miracle_2026 SET paid_at=now(), receipt=$2 WHERE collector=$1', [key, result.reference]);
+    return 'paid';
+  } catch {
+    console.warn('Christmas gift needs reconciliation', key);
+    return 'pending';
+  }
+}
+
 require('./modules/claim-portal-api').startClaimPortalApi({
+  miracle, miracleStatus,
   pool: claimsPool,
   guildId: GUILD_ID,
   quote: getClaimPortalQuote,

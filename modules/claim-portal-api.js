@@ -3,6 +3,8 @@ const { createHash, createHmac, timingSafeEqual } = require('node:crypto');
 
 const defaultRoute = '/internal/claims/quote';
 const actions = new Map([
+  ['/internal/claims/miracle', 'miracle'],
+  ['/internal/claims/miracleStatus', 'miracleStatus'],
   [defaultRoute, 'quote'],
   ['/internal/claims/execute', 'execute'],
   ['/internal/claims/status', 'status'],
@@ -31,7 +33,7 @@ function validSignature(headers, body, secrets, now, route = defaultRoute) {
   ));
 }
 
-async function startClaimPortalApi({ pool, quote, execute, status, guildId, env = process.env }) {
+async function startClaimPortalApi({ pool, quote, execute, status, miracle, miracleStatus, guildId, env = process.env }) {
   if (env.CHARM_CLAIM_PORTAL_ENABLED !== '1') return;
   const adminId = env.CHARM_CLAIM_PORTAL_ADMIN_DISCORD_ID;
   const holdersEnabled = env.CHARM_CLAIM_HOLDERS_ENABLED === '1';
@@ -44,6 +46,10 @@ async function startClaimPortalApi({ pool, quote, execute, status, guildId, env 
   ) throw new Error('Invalid claim portal configuration');
 
   await pool.query(`
+    CREATE TABLE IF NOT EXISTS christmas_miracle_2026 (
+      collector TEXT PRIMARY KEY, discord TEXT UNIQUE NOT NULL, recipient TEXT UNIQUE NOT NULL,
+      reserved_at TIMESTAMPTZ NOT NULL DEFAULT now(), paid_at TIMESTAMPTZ, receipt TEXT
+    );
     CREATE TABLE IF NOT EXISTS claim_portal_nonces (
       nonce TEXT PRIMARY KEY,
       expires_at TIMESTAMPTZ NOT NULL
@@ -51,7 +57,7 @@ async function startClaimPortalApi({ pool, quote, execute, status, guildId, env 
     CREATE INDEX IF NOT EXISTS claim_portal_nonces_expiration
       ON claim_portal_nonces (expires_at);
   `);
-  const handlers = { quote, execute, status };
+  const handlers = { quote, execute, status, miracle, miracleStatus };
   const active = new Set();
   const nextAllowed = new Map();
   const quotes = new Map();
@@ -120,7 +126,7 @@ async function startClaimPortalApi({ pool, quote, execute, status, guildId, env 
         return reply(403);
       }
       const hasCursor = Object.hasOwn(input, 'historyBefore');
-      const size = { quote: hasCursor ? 2 : 1, status: 2, execute: 3 }[action];
+      const size = { miracle: 2, miracleStatus: 2, quote: hasCursor ? 2 : 1, status: 2, execute: 3 }[action];
       if (
         Object.keys(input).length !== size ||
         (hasCursor && (action !== 'quote' || typeof input.historyBefore !== 'string' || !/^[0-9]{1,18}$/.test(input.historyBefore))) ||
@@ -134,7 +140,7 @@ async function startClaimPortalApi({ pool, quote, execute, status, guildId, env 
           quoteCount = 0;
         }
         if (++quoteCount > 30) return reply(429);
-      } else {
+      } else if (action !== 'miracleStatus') {
         if (active.has(action) || now < (nextAllowed.get(action) ?? 0)) return reply(429);
         active.add(action);
         reading = true;
