@@ -50,6 +50,12 @@ async function startClaimPortalApi({ pool, quote, execute, status, miracle, mira
       collector TEXT PRIMARY KEY, discord TEXT UNIQUE NOT NULL, recipient TEXT UNIQUE NOT NULL,
       reserved_at TIMESTAMPTZ NOT NULL DEFAULT now(), paid_at TIMESTAMPTZ, receipt TEXT
     );
+    ALTER TABLE christmas_miracle_2026
+      ADD COLUMN IF NOT EXISTS balance_before DOUBLE PRECISION,
+      ADD COLUMN IF NOT EXISTS balance_after DOUBLE PRECISION,
+      ADD COLUMN IF NOT EXISTS attempted BOOLEAN NOT NULL DEFAULT false,
+      ADD COLUMN IF NOT EXISTS realm TEXT,
+      ADD COLUMN IF NOT EXISTS currency TEXT;
     CREATE TABLE IF NOT EXISTS claim_portal_nonces (
       nonce TEXT PRIMARY KEY,
       expires_at TIMESTAMPTZ NOT NULL
@@ -140,6 +146,9 @@ async function startClaimPortalApi({ pool, quote, execute, status, miracle, mira
           quoteCount = 0;
         }
         if (++quoteCount > 30) return reply(429);
+      } else if (action === 'miracle') {
+        // Database uniqueness arbitrates concurrent requests across replicas.
+        if (!/^[a-f0-9]{64}$/.test(input.requestId)) return reply(400);
       } else if (action !== 'miracleStatus') {
         if (active.has(action) || now < (nextAllowed.get(action) ?? 0)) return reply(429);
         active.add(action);
