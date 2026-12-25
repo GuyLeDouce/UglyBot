@@ -2,11 +2,11 @@ const deadline = Date.parse('2027-01-01T13:23:27Z');
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 module.exports = function gifts({ pool, enabled, inputs, recipientFor, balance, payout, sleep = wait }) {
-  async function read(settings, id) {
+  async function read(settings, id, discord) {
     let timer;
     try {
       const value = await Promise.race([
-        balance(settings.drip_realm_id, [id], settings.currency_id, settings),
+        balance(settings, id, discord),
         new Promise(resolve => { timer = setTimeout(() => resolve(null), 10000); }),
       ]);
       return Number.isFinite(value) ? value : null;
@@ -17,11 +17,12 @@ module.exports = function gifts({ pool, enabled, inputs, recipientFor, balance, 
   async function confirm(row, settings, delays) {
     for (const delay of delays) {
       if (delay) await sleep(delay);
-      const after = await read(settings, row.recipient);
+      const after = await read(settings, row.recipient, row.discord);
       if (after === null) break;
       if (Math.abs(after - row.balance_before - 5000) < 0.000001) {
-        await pool.query('UPDATE christmas_miracle_2026 SET paid_at=COALESCE(paid_at,now()), balance_after=$2 WHERE collector=$1',
+        const updated = await pool.query('UPDATE christmas_miracle_2026 SET paid_at=now(), balance_after=$2 WHERE collector=$1 AND paid_at IS NULL',
           [row.collector, after]);
+        if (updated?.rowCount) console.info('Christmas gift: 5000 increase confirmed');
         return { before: row.balance_before, after };
       }
     }
@@ -54,7 +55,7 @@ module.exports = function gifts({ pool, enabled, inputs, recipientFor, balance, 
     const { links, settings } = await inputs(guild, discord);
     const recipient = await recipientFor(guild, discord, links, settings);
     if (!recipient) return 'connect';
-    const before = await read(settings, recipient);
+    const before = await read(settings, recipient, discord);
     if (before === null) {
       console.warn('Christmas gift: starting balance unavailable');
       return 'retry';
@@ -71,7 +72,7 @@ module.exports = function gifts({ pool, enabled, inputs, recipientFor, balance, 
     try { result = await payout(recipient, 5000, settings); }
     catch { console.warn('Christmas gift: checking uncertain transfer by balance'); }
     if (result?.rejected) {
-      // The guarded sender returns rejected only for preflight or explicit refusal.
+      // The transfer adapter returns rejected only for preflight or explicit refusal.
       await pool.query('DELETE FROM christmas_miracle_2026 WHERE collector=$1 AND NOT attempted AND paid_at IS NULL', [key]);
       return 'retry';
     }

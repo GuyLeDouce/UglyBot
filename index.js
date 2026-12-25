@@ -11202,8 +11202,12 @@ client.login(DISCORD_TOKEN);
 
 const { miracle, miracleStatus } = require('./modules/christmas')({
   pool: claimsPool, enabled: webClaimsEnabled, inputs: passiveClaimInputs,
-  recipientFor: guardedClaimRecipient, balance: getDripMemberCurrencyBalance,
-  payout: guardedClaimPayout,
+  recipientFor: guardedClaimRecipient,
+  ...require('./modules/christmas-transfer')({
+    search: searchDripMembers, accountFor: findDripAccountByDiscordId,
+    senderFor: resolveConfiguredDripSenderMemberId, botId: DISCORD_CLIENT_ID,
+    transfer: postDripTransfer,
+  }),
 });
 
 require('./modules/claim-portal-api').startClaimPortalApi({
