@@ -3,6 +3,8 @@ const { createHash, createHmac, timingSafeEqual } = require('node:crypto');
 
 const defaultRoute = '/internal/claims/quote';
 const actions = new Map([
+  ['/internal/claims/store', 'store'],
+  ['/internal/claims/buy', 'buy'],
   ['/internal/claims/miracle', 'miracle'],
   ['/internal/claims/miracleStatus', 'miracleStatus'],
   [defaultRoute, 'quote'],
@@ -33,7 +35,7 @@ function validSignature(headers, body, secrets, now, route = defaultRoute) {
   ));
 }
 
-async function startClaimPortalApi({ pool, quote, execute, status, miracle, miracleStatus, guildId, env = process.env }) {
+async function startClaimPortalApi({ pool, quote, execute, status, store, buy, miracle, miracleStatus, guildId, env = process.env }) {
   if (env.CHARM_CLAIM_PORTAL_ENABLED !== '1') return;
   const adminId = env.CHARM_CLAIM_PORTAL_ADMIN_DISCORD_ID;
   const holdersEnabled = env.CHARM_CLAIM_HOLDERS_ENABLED === '1';
@@ -63,7 +65,7 @@ async function startClaimPortalApi({ pool, quote, execute, status, miracle, mira
     CREATE INDEX IF NOT EXISTS claim_portal_nonces_expiration
       ON claim_portal_nonces (expires_at);
   `);
-  const handlers = { quote, execute, status, miracle, miracleStatus };
+  const handlers = { quote, execute, status, store, buy, miracle, miracleStatus };
   const active = new Set();
   const nextAllowed = new Map();
   const quotes = new Map();
@@ -131,12 +133,20 @@ async function startClaimPortalApi({ pool, quote, execute, status, miracle, mira
         console.warn('Claim API caller identity rejected');
         return reply(403);
       }
+      const market = action === 'buy' || action === 'store';
+      if (market && discordId !== adminId) return reply(403);
+      if (action === 'buy' && (
+        !/^[a-z]{3,12}$/.test(input.item ?? '') ||
+        !Number.isSafeInteger(input.price) ||
+        !/^0x[a-f0-9]{40}$/.test(input.wallet ?? '') ||
+        typeof input.requestId !== 'string'
+      )) return reply(400);
       const hasCursor = Object.hasOwn(input, 'historyBefore');
-      const size = { miracle: 2, miracleStatus: 2, quote: hasCursor ? 2 : 1, status: 2, execute: 3 }[action];
+      const size = { store: 1, buy: 5, miracle: 2, miracleStatus: 2, quote: hasCursor ? 2 : 1, status: 2, execute: 3 }[action];
       if (
         Object.keys(input).length !== size ||
         (hasCursor && (action !== 'quote' || typeof input.historyBefore !== 'string' || !/^[0-9]{1,18}$/.test(input.historyBefore))) ||
-        (action !== 'quote' && !requestIdPattern.test(input.requestId ?? '')) ||
+        (action !== 'store' && action !== 'quote' && !requestIdPattern.test(input.requestId ?? '')) ||
         (action === 'execute' && !confirmationPattern.test(input.confirmed ?? ''))
       ) return reply(400);
       if (action === 'quote') {
@@ -161,7 +171,7 @@ async function startClaimPortalApi({ pool, quote, execute, status, miracle, mira
         [req.headers['x-claim-nonce'], new Date(Number(req.headers['x-claim-timestamp']) + skew + 1000)]
       );
       if (!nonce.rowCount) return reply(403);
-      const command = { requestId: input.requestId, confirmed: input.confirmed, historyBefore: input.historyBefore };
+      const command = market ? input : { requestId: input.requestId, confirmed: input.confirmed, historyBefore: input.historyBefore };
       const operation = action === 'quote' ? sharedQuote(discordId, command) : handlers[action](guildId, discordId, command);
       if (!operation) return reply(429);
       const result = await operation;

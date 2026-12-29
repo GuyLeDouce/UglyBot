@@ -11211,6 +11211,8 @@ const { miracle, miracleStatus } = require('./modules/christmas')({
 });
 
 require('./modules/claim-portal-api').startClaimPortalApi({
+  store: (guild, user) => marketplaceCommand.webStore(getMarketplaceCommandDeps(), guild, user),
+  buy: (guild, user, input) => marketplaceCommand.webBuy(getMarketplaceCommandDeps(), client, guild, user, input),
   miracle, miracleStatus,
   pool: claimsPool,
   guildId: GUILD_ID,

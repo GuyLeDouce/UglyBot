@@ -27,7 +27,7 @@ const DEFAULT_MARKETPLACE_ADMIN_USER_IDS = Object.freeze([
 const MARKETPLACE_PURCHASE_TABLE = 'malformed_marketplace_purchases';
 const CONFIRMATION_TTL_MS = 5 * 60 * 1000;
 const STALE_RESERVATION_MINUTES = 15;
-const STOCK_CONSUMING_STATUSES = ['reserved', 'paid_pending_delivery', 'delivered'];
+const STOCK_CONSUMING_STATUSES = ['reserved', 'web_payment', 'paid_pending_delivery', 'delivered'];
 
 const MARKETPLACE_MONTHLY_CAPS = Object.freeze({
   charm: 2,
@@ -231,6 +231,7 @@ async function ensureMarketplaceTables(deps = {}) {
   `);
 
   const columns = [
+    ['web_request', 'TEXT'],
     ['guild_id', 'TEXT'],
     ['user_id', 'TEXT'],
     ['item_key', 'TEXT'],
@@ -253,6 +254,8 @@ async function ensureMarketplaceTables(deps = {}) {
     await pool.query(`ALTER TABLE ${MARKETPLACE_PURCHASE_TABLE} ADD COLUMN IF NOT EXISTS ${name} ${type};`);
   }
 
+  await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS malformed_marketplace_request_idx
+    ON ${MARKETPLACE_PURCHASE_TABLE} (guild_id,user_id,web_request) WHERE web_request IS NOT NULL`);
   await pool.query(
     `CREATE INDEX IF NOT EXISTS malformed_marketplace_stock_idx
      ON ${MARKETPLACE_PURCHASE_TABLE} (guild_id, item_key, month_key, status);`
@@ -329,7 +332,7 @@ function advisoryLockKey(value) {
   return crypto.createHash('sha256').update(String(value)).digest().readBigInt64BE(0).toString();
 }
 
-async function reserveMarketplacePurchase(deps, { guildId, userId, item, walletAddress }) {
+async function reserveMarketplacePurchase(deps, { guildId, userId, item, walletAddress, requestId = null }) {
   const pool = resolveMarketplacePool(deps);
   if (!pool?.connect) {
     throw new Error('Marketplace database pool does not support transactions.');
@@ -354,7 +357,7 @@ async function reserveMarketplacePurchase(deps, { guildId, userId, item, walletA
        FROM ${MARKETPLACE_PURCHASE_TABLE}
        WHERE guild_id = $1
          AND user_id = $2
-         AND status = 'reserved'
+         AND status IN ('reserved','web_payment')
        ORDER BY created_at DESC
        LIMIT 1`,
       [String(guildId), String(userId)]
@@ -394,8 +397,8 @@ async function reserveMarketplacePurchase(deps, { guildId, userId, item, walletA
 
     const insert = await db.query(
       `INSERT INTO ${MARKETPLACE_PURCHASE_TABLE}
-         (guild_id, user_id, item_key, item_name, price, month_key, wallet_address, status, created_at, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, 'reserved', NOW(), NOW())
+         (guild_id, user_id, item_key, item_name, price, month_key, wallet_address, status, created_at, updated_at, web_request)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, 'reserved', NOW(), NOW(), $8)
        RETURNING *`,
       [
         String(guildId),
@@ -404,7 +407,7 @@ async function reserveMarketplacePurchase(deps, { guildId, userId, item, walletA
         item.name,
         Math.floor(Number(item.price) || 0),
         monthKey,
-        walletAddress,
+        walletAddress, requestId,
       ]
     );
 
@@ -473,7 +476,7 @@ async function markPurchasePaid(deps, purchaseId) {
      SET status = 'paid_pending_delivery',
          updated_at = NOW()
      WHERE id = $1
-       AND status = 'reserved'
+       AND status IN ('reserved','web_payment')
      RETURNING *`,
     [String(purchaseId)]
   );
@@ -823,7 +826,7 @@ async function getUserCharmBalance(deps, guildId, userId) {
         spendable.settings
       );
 
-  if (!Number.isFinite(Number(balance))) {
+  if (balance == null || !Number.isFinite(Number(balance))) {
     return {
       ok: false,
       reason: 'Could not check your $CHARM balance right now. Please try again in a moment.',
@@ -1246,7 +1249,7 @@ async function handleMarketplaceConfirmation(interaction, deps, action, token) {
   try {
     await interaction.deferUpdate();
 
-    const wallet = await getLinkedWallet(deps, interaction.guildId, interaction.user.id);
+    const wallet = state.web ? {walletAddress: state.web.wallet} : await getLinkedWallet(deps, interaction.guildId, interaction.user.id);
     if (!wallet.walletAddress) {
       clearPendingConfirmation(token);
       await interaction.editReply({
@@ -1294,6 +1297,7 @@ async function handleMarketplaceConfirmation(interaction, deps, action, token) {
       userId: interaction.user.id,
       item: selectedItem,
       walletAddress: wallet.walletAddress,
+      requestId: state.web?.requestId,
     });
 
     if (!reservation.ok) {
@@ -1335,6 +1339,14 @@ async function handleMarketplaceConfirmation(interaction, deps, action, token) {
       return true;
     }
 
+    // Never expire a web reservation after an uncertain DRIP outcome.
+    if (state.web) {
+      const held = await resolveMarketplacePool(deps).query(
+        `UPDATE ${MARKETPLACE_PURCHASE_TABLE} SET status='web_payment', updated_at=NOW()
+         WHERE id=$1 AND status='reserved' AND web_request=$2`, [reservedPurchase.id, state.web.requestId]);
+      if (!held.rowCount) throw new Error('Reservation expired');
+      state.web.started = true;
+    }
     try {
       await transferCharmToMarketplace(
         deps,
@@ -1344,6 +1356,10 @@ async function handleMarketplaceConfirmation(interaction, deps, action, token) {
         balanceCheck.spendable
       );
     } catch (paymentError) {
+      if (state.web) {
+        await deliveryThread.send('Payment needs admin review. Check DRIP before delivery or retrying.').catch(() => null);
+        throw paymentError;
+      }
       const failedPurchase = await markPurchaseFailed(deps, reservedPurchase.id, 'failed_payment').catch(() => null);
       await archiveFailedThread(
         deliveryThread,
@@ -1753,7 +1769,62 @@ async function handleMarketplaceModalSubmit(interaction, deps) {
   }
 }
 
+async function webStore(deps, guildId, userId) {
+  const [items, funds, history, art] = await Promise.all([
+    getMarketplaceStockSummaries(deps, guildId),
+    getUserCharmBalance(deps, guildId, userId).catch(() => null),
+    resolveMarketplacePool(deps).query(
+      `SELECT id,item_name,price,wallet_address,status,thread_id,created_at,reward_image_url,reward_opensea_url,delivery_message_id
+       FROM ${MARKETPLACE_PURCHASE_TABLE} WHERE guild_id=$1 AND user_id=$2 ORDER BY id DESC LIMIT 100`,
+      [guildId,userId]),
+    resolveMarketplacePool(deps).query(
+      `SELECT DISTINCT ON (item_key) item_key,reward_image_url FROM ${MARKETPLACE_PURCHASE_TABLE}
+       WHERE guild_id=$1 AND status='delivered' AND reward_image_url LIKE 'https://%'
+       ORDER BY item_key,id DESC`, [guildId]),
+  ]);
+  return {
+    balance: funds?.ok ? funds.balance : null,
+    items: items.map(({item,cap,remaining}) => ({key:item.key,name:item.name,price:item.price,cap,remaining,image:art.rows.find(r=>r.item_key===item.key)?.reward_image_url ?? null})),
+    orders: history.rows.map(row => ({
+      id:String(row.id), name:row.item_name, price:Number(row.price), wallet:row.wallet_address,
+      status:row.status === 'paid_pending_delivery' && !row.delivery_message_id ? 'review' : row.status,
+      date:row.created_at, image:row.reward_image_url, reward:row.reward_opensea_url,
+      thread:row.thread_id ? `https://discord.com/channels/${guildId}/${row.thread_id}` : null,
+    })),
+  };
+}
+
+// The signed UglyDex request supplies a freshly checked, active collector wallet.
+// Adapt only Discord's reply transport. Run the same checkout and delivery code.
+async function webBuy(deps, client, guildId, userId, input) {
+  const item = getMarketplaceItem(input.item);
+  if (!item || item.price !== input.price) return {message:'Reward changed. Refresh before purchasing.'};
+  const existing = await resolveMarketplacePool(deps).query(
+    `SELECT id FROM ${MARKETPLACE_PURCHASE_TABLE} WHERE guild_id=$1 AND user_id=$2 AND web_request=$3`,
+    [guildId,userId,input.requestId]);
+  if (existing.rowCount) return {message:'Already submitted. Check My Orders.'};
+  const guild = await client.guilds.fetch(guildId);
+  const member = await guild.members.fetch(userId);
+  let message = 'Check My Orders before trying again.';
+  const respond = async payload => { message = payload.content; };
+  const interaction = {guild, guildId, member, user:member.user, client,
+    channelId: MARKETPLACE_THREAD_PARENT_CHANNEL_ID || MARKETPLACE_NOTICE_CHANNEL_ID,
+    deferUpdate: async () => {}, editReply:respond, reply:respond, update:respond};
+  const token = createConfirmation(interaction,item);
+  const state = pendingConfirmations.get(token);
+  state.web = {wallet:input.wallet, requestId:input.requestId};
+  try {
+    await handleMarketplaceConfirmation(interaction,deps,'yes',token);
+    if (state.web.started) message = state.completed ? 'Purchase received. Check your private Discord thread.' :
+      'Payment requires review. Check DRIP and My Orders before retrying.';
+    return {message};
+  } finally {
+    clearPendingConfirmation(token);
+  }
+}
+
 module.exports = {
+  webStore, webBuy,
   MARKETPLACE_ITEMS,
   MARKETPLACE_MONTHLY_CAPS,
   MARKETPLACE_NOTICE_CHANNEL_ID,
