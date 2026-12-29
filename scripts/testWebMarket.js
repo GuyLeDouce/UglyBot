@@ -14,8 +14,14 @@ async function test(timeout) {
     if(sql.includes('RETURNING *') || sql.includes("SET status='web_payment'")) rows.push(order);
     return {rows,rowCount:rows.length};
   }};
-  const deps={marketplacePool:pool,getMarketplaceSpendableBalance:async()=>({ok:true,settings:{},memberIds:['buyer'],botMemberId:'bot'}),
-    extractDripCurrencyAmountFromPayload:()=>40000,awardDripPoints:async(a,b,amount)=>{charges++;assert.equal(amount,20000);if(timeout)throw Error('unknown')}};
+  const deps={marketplacePool:pool,getMarketplaceSpendableBalance:async()=>({ok:true,settings:{drip_realm_id:'realm',currency_id:'charm',drip_api_key:'mock'},memberIds:['buyer'],botMemberId:'bot'}),
+    extractDripCurrencyAmountFromPayload:()=>40000,getWalletLinks:async()=>[{verified:true,drip_member_id:'buyer'}],
+    webTransport:{buildDripHeaders:()=>({}),fetchWithTimeout:async(url,options)=>{
+      charges++;assert.ok(url.endsWith('/members/buyer/transfer'));
+      assert.deepEqual(JSON.parse(options.body),{amount:20000,currencyId:'charm',recipientId:'bot'});
+      if(timeout)throw Error('unknown');
+      return {ok:true,status:200,json:async()=>({success:true})};
+    }}};
   const thread={id:'123',members:{add:async()=>{}},send:async msg=>{messages.push(msg);return {id:'999'}}};
   const user='826581856400179210';
   const guild={members:{cache:new Map(),fetch:async()=>({user:{id:user,username:'owner'}})},channels:{fetch:async()=>({threads:{create:async()=>thread}})}};
@@ -30,6 +36,7 @@ async function test(timeout) {
   assert.equal(order.wallet_address,input.wallet);
   assert.equal(order.status,timeout?'web_payment':'paid_pending_delivery');
   if(!timeout) assert.ok(messages.some(m=>m.components?.length));
+  if(!timeout) assert.ok(messages.at(-1).allowedMentions.users.includes(user));
   const snapshot=await webStore(deps,'123',user);
   assert.equal(snapshot.orders[0].status,order.status);
   assert.equal(snapshot.items.length,7);

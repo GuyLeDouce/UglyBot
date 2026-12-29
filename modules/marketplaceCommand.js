@@ -755,7 +755,7 @@ function buildMarketplaceAdminReadyPayload(purchase) {
   const buyerId = String(purchase.user_id);
   const adminIds = getMarketplaceAdminUserIds()
     .map((userId) => String(userId))
-    .filter((userId) => userId && userId !== buyerId);
+    .filter((userId) => userId && (purchase.web_request || userId !== buyerId));
   const uniqueAdminIds = [...new Set(adminIds)];
   const mentions = uniqueAdminIds.map((userId) => `<@${userId}>`).join(' ');
   return {
@@ -1292,6 +1292,12 @@ async function handleMarketplaceConfirmation(interaction, deps, action, token) {
       return true;
     }
 
+    let sender;
+    if (state.web) {
+      const links = await deps.getWalletLinks(interaction.guildId, interaction.user.id);
+      sender = require('./madlibEconomy').canonicalMember(balanceCheck.spendable, links, deps.collectDripMemberIdCandidates);
+      if (!sender || sender === balanceCheck.spendable.botMemberId) throw new Error('Unverified payment sender');
+    }
     const reservation = await reserveMarketplacePurchase(deps, {
       guildId: interaction.guildId,
       userId: interaction.user.id,
@@ -1348,7 +1354,13 @@ async function handleMarketplaceConfirmation(interaction, deps, action, token) {
       state.web.started = true;
     }
     try {
-      await transferCharmToMarketplace(
+      if (state.web) {
+        const {settings,botMemberId} = balanceCheck.spendable;
+        await require('./madlibEconomy').strictTransfer(settings.drip_realm_id, [botMemberId],
+          selectedItem.price, settings.currency_id, settings, {
+            requireTransfer:true, context:'web_marketplace', senderMemberIdOverride:sender,
+          }, deps.webTransport);
+      } else await transferCharmToMarketplace(
         deps,
         interaction.guildId,
         interaction.user.id,
@@ -1356,10 +1368,11 @@ async function handleMarketplaceConfirmation(interaction, deps, action, token) {
         balanceCheck.spendable
       );
     } catch (paymentError) {
-      if (state.web) {
+      if (state.web && !paymentError.safeToRetry) {
         await deliveryThread.send('Payment needs admin review. Check DRIP before delivery or retrying.').catch(() => null);
         throw paymentError;
       }
+      if (state.web) state.web.started = false;
       const failedPurchase = await markPurchaseFailed(deps, reservedPurchase.id, 'failed_payment').catch(() => null);
       await archiveFailedThread(
         deliveryThread,

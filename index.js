@@ -7912,6 +7912,8 @@ madlib.initMadlib({
 
 function getMarketplaceCommandDeps() {
   return {
+    collectDripMemberIdCandidates,
+    webTransport: {fetchWithTimeout, buildDripHeaders, botDiscordId:client.user?.id || DISCORD_CLIENT_ID},
     clientUserId: client.user?.id || DISCORD_CLIENT_ID || null,
     marketplacePool: prizesPool,
     getWalletLinks,

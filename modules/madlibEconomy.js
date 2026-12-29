@@ -1,13 +1,13 @@
 'use strict';
 const { MadlibError,check } = require('./madlibCore');
-/** Opt-in guard called by the existing awardDripPoints helper only for Mad Libs.
+/** Opt-in guard called by the existing awardDripPoints helper for Mad Libs and owner marketplace checkout.
  * One documented route, explicit currency, no alternative payload or credit fallback.
  * https://docs.drip.re/api-reference/realm-members-balances/transfer-member-balance-of-a-currency
  */
 async function strictTransfer(realmId,memberIds,amount,currencyId,settings,options,transport) {
   const recipients=Array.isArray(memberIds)?memberIds:[memberIds];
   const sender=options.senderMemberIdOverride||transport.defaultSender;
-  check(options.requireTransfer===true&&/^madlib_(play|reward|refund):/.test(options.context||''),'TRANSFER_CONFIG','Mad Libs must use a scoped transfer context.');
+  check(options.requireTransfer===true&&(/^madlib_(play|reward|refund):/.test(options.context||'')||(options.context==='web_marketplace'&&options.senderMemberIdOverride)),'TRANSFER_CONFIG','A scoped transfer context is required.');
   check(recipients.length===1&&typeof recipients[0]==='string'&&recipients[0]&&sender&&sender!==recipients[0]&&sender!==transport.botDiscordId,'TRANSFER_CONFIG','A single unambiguous sender and recipient are required.');
   check(Number.isSafeInteger(amount)&&amount>0&&currencyId&&realmId&&settings?.drip_api_key,'TRANSFER_CONFIG','The amount, realm, currency, or existing DRIP credentials are not configured.');
   const url=`https://api.drip.re/api/v1/realms/${encodeURIComponent(realmId)}/members/${encodeURIComponent(sender)}/transfer`;
