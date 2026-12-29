@@ -86,6 +86,7 @@ async function run() {
   const holderEnv = { ...env, CHARM_CLAIM_HOLDERS_ENABLED: '1', CHARM_CLAIM_INTERNAL_PORT: '55922' };
   const holderServer = await startClaimPortalApi({
     pool, guildId: guild, env: holderEnv,
+    inventory:async()=>({ok:true}), shelf:async()=>({ok:true}),
     store: async () => ({ok:true}), buy: async () => ({ok:true}),
     quote: async (g, d) => {
       assert.equal(g, guild);
@@ -99,10 +100,10 @@ async function run() {
     });
     const member = '345678901234567890';
     const memberBody = JSON.stringify({ discordId: member });
-    for (const action of ["store","buy"]) {
+    for (const action of ["store","buy","inventory","shelf"]) {
       const endpoint = "/internal/claims/"+action;
       for(const discordId of [member,admin]) {
-        const data=JSON.stringify({discordId,...(action==="buy"?{item:"common",wallet:"0x"+"a".repeat(40),price:20000,requestId:"a-valid-test-request"}:{})});
+        const data=JSON.stringify({discordId,...(action==="buy"?{item:"nft1v1",wallet:"0x"+"a".repeat(40),price:20000,requestId:"a-valid-test-request"}:action==="inventory"?{action:"read"}:{})});
         assert.equal((await postHolder(endpoint,data,signed(endpoint,data))).status,discordId===admin?200:403);
       }
     }

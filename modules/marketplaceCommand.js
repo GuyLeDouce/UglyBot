@@ -1,3 +1,4 @@
+const stockWallet = require('./marketInventory');
 const crypto = require('crypto');
 const {
   SlashCommandBuilder,
@@ -169,6 +170,7 @@ function getMarketplaceMonthKey(date = new Date(), timeZone = MARKETPLACE_TIME_Z
 }
 
 function getMarketplaceCap(itemKey) {
+  if(stockWallet.keyPattern.test(itemKey)) return 1;
   return Math.max(0, Math.floor(Number(MARKETPLACE_MONTHLY_CAPS[itemKey]) || 0));
 }
 
@@ -411,6 +413,7 @@ async function reserveMarketplacePurchase(deps, { guildId, userId, item, walletA
       ]
     );
 
+    if(item.contract) await stockWallet.reserve(db,guildId,item,insert.rows[0].id);
     await db.query('COMMIT');
     done = true;
     return {
@@ -662,7 +665,7 @@ function buildDeliveryButtonRow(purchase, delivered = false) {
 
 function buildDeliveryEmbed(purchase, { buyerUser = null, stock = null, delivered = false } = {}) {
   const buyerTag = buyerUser?.tag ? `\n${buyerUser.tag}` : '';
-  const stockText = stock
+  const stockText = stockWallet.keyPattern.test(purchase.item_key) ? 'One specific NFT · wallet inventory' : stock
     ? `${stock.sold}/${stock.cap} sold this month (${stock.remaining} left)`
     : `${purchase.month_key || getMarketplaceMonthKey()} month`;
   const embed = new EmbedBuilder()
@@ -1203,7 +1206,7 @@ async function handleMarketplaceConfirmation(interaction, deps, action, token) {
     return true;
   }
 
-  const selectedItem = getMarketplaceItem(state.itemKey);
+  const selectedItem = state.web?.asset || getMarketplaceItem(state.itemKey);
   if (!selectedItem) {
     clearPendingConfirmation(token);
     await interaction.update({
@@ -1345,6 +1348,16 @@ async function handleMarketplaceConfirmation(interaction, deps, action, token) {
       return true;
     }
 
+    if (state.web?.asset) {
+      const asset=state.web.asset;
+      const owned=await (deps.inventoryOwner || stockWallet.chainOwns)(asset).catch(()=>false);
+      if(!owned){
+        await markPurchaseFailed(deps,reservedPurchase.id,'failed_ownership');
+        await archiveFailedThread(deliveryThread,'Ownership check failed. No payment taken.');
+        await interaction.editReply({content:'Ownership could not be verified. No payment taken.'});
+        return true;
+      }
+    }
     // Never expire a web reservation after an uncertain DRIP outcome.
     if (state.web) {
       const held = await resolveMarketplacePool(deps).query(
@@ -1782,7 +1795,8 @@ async function handleMarketplaceModalSubmit(interaction, deps) {
   }
 }
 
-async function webStore(deps, guildId, userId) {
+async function webStore(deps, guildId, userId, exact=false) {
+  if(exact)await stockWallet.setup(resolveMarketplacePool(deps));
   const [items, funds, history, art] = await Promise.all([
     getMarketplaceStockSummaries(deps, guildId),
     getUserCharmBalance(deps, guildId, userId).catch(() => null),
@@ -1797,7 +1811,7 @@ async function webStore(deps, guildId, userId) {
   ]);
   return {
     balance: funds?.ok ? funds.balance : null,
-    items: items.map(({item,cap,remaining}) => ({key:item.key,name:item.name,price:item.price,cap,remaining,image:art.rows.find(r=>r.item_key===item.key)?.reward_image_url ?? null})),
+    items: exact ? await stockWallet.list(resolveMarketplacePool(deps),guildId,true) : items.map(({item,cap,remaining}) => ({key:item.key,name:item.name,price:item.price,cap,remaining,image:art.rows.find(r=>r.item_key===item.key)?.reward_image_url ?? null})),
     orders: history.rows.map(row => ({
       id:String(row.id), name:row.item_name, price:Number(row.price), wallet:row.wallet_address,
       status:row.status === 'paid_pending_delivery' && !row.delivery_message_id ? 'review' : row.status,
@@ -1810,7 +1824,9 @@ async function webStore(deps, guildId, userId) {
 // The signed UglyDex request supplies a freshly checked, active collector wallet.
 // Adapt only Discord's reply transport. Run the same checkout and delivery code.
 async function webBuy(deps, client, guildId, userId, input) {
-  const item = getMarketplaceItem(input.item);
+  const exact=stockWallet.keyPattern.test(input.item);
+  const item = exact ? (await stockWallet.list(resolveMarketplacePool(deps),guildId,true)).find(x=>x.key===input.item) : getMarketplaceItem(input.item);
+  if(item?.contract) item.name += ' · '+item.contract;
   if (!item || item.price !== input.price) return {message:'Reward changed. Refresh before purchasing.'};
   const existing = await resolveMarketplacePool(deps).query(
     `SELECT id FROM ${MARKETPLACE_PURCHASE_TABLE} WHERE guild_id=$1 AND user_id=$2 AND web_request=$3`,
@@ -1825,7 +1841,7 @@ async function webBuy(deps, client, guildId, userId, input) {
     deferUpdate: async () => {}, editReply:respond, reply:respond, update:respond};
   const token = createConfirmation(interaction,item);
   const state = pendingConfirmations.get(token);
-  state.web = {wallet:input.wallet, requestId:input.requestId};
+  state.web = {wallet:input.wallet, requestId:input.requestId,asset:exact?item:null};
   try {
     await handleMarketplaceConfirmation(interaction,deps,'yes',token);
     if (state.web.started) message = state.completed ? 'Purchase received. Check your private Discord thread.' :

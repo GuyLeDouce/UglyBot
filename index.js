@@ -7912,6 +7912,16 @@ madlib.initMadlib({
 
 function getMarketplaceCommandDeps() {
   return {
+    inventoryPage: async cursor => {
+      const url = new URL(alchemyNftUrl(DEFAULT_NFT_CHAIN, 'getNFTsForOwner'));
+      url.searchParams.set('owner', require('./modules/marketInventory').wallet);
+      url.searchParams.set('pageSize','100');
+      url.searchParams.set('withMetadata','true');
+      if(cursor) url.searchParams.set('pageKey',cursor);
+      const res = await fetchWithTimeout(url.toString(), {timeoutMs:18000,redirect:'error'});
+      if(!res.ok) throw Error('Wallet unavailable');
+      return res.json();
+    },
     collectDripMemberIdCandidates,
     webTransport: {fetchWithTimeout, buildDripHeaders, botDiscordId:client.user?.id || DISCORD_CLIENT_ID},
     clientUserId: client.user?.id || DISCORD_CLIENT_ID || null,
@@ -11212,7 +11222,22 @@ const { miracle, miracleStatus } = require('./modules/christmas')({
   }),
 });
 
+// Read-only Ethereum import. First sync never publishes a listing.
+async function seedMarketWallet() {
+  if (process.env.CHARM_CLAIM_PORTAL_ENABLED !== '1') return;
+  const inventory = require('./modules/marketInventory');
+  const deps = getMarketplaceCommandDeps();
+  await inventory.setup(prizesPool);
+  if ((await prizesPool.query('SELECT 1 FROM malformed_wallet_sync WHERE guild=$1',[GUILD_ID])).rowCount) return;
+  await inventory.refresh(prizesPool,GUILD_ID,deps.inventoryPage);
+  const rows=await inventory.list(prizesPool,GUILD_ID);
+  console.log('Marketplace wallet imported',rows.length,'assets,',rows.filter(r=>r.contract===SQUIGS_CONTRACT).length,'Squigs');
+}
+seedMarketWallet().catch(()=>console.warn('Marketplace wallet needs manual refresh'));
+
 require('./modules/claim-portal-api').startClaimPortalApi({
+  inventory: (guild, user, input) => require('./modules/marketInventory').inventory(getMarketplaceCommandDeps(),guild,input),
+  shelf: (guild, user) => marketplaceCommand.webStore(getMarketplaceCommandDeps(),guild,user,true),
   store: (guild, user) => marketplaceCommand.webStore(getMarketplaceCommandDeps(), guild, user),
   buy: (guild, user, input) => marketplaceCommand.webBuy(getMarketplaceCommandDeps(), client, guild, user, input),
   miracle, miracleStatus,
