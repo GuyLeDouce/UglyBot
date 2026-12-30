@@ -1,3 +1,4 @@
+const launch = require('./marketLaunch');
 const stockWallet = require('./marketInventory');
 const crypto = require('crypto');
 const {
@@ -1157,6 +1158,7 @@ async function refreshMarketplacePanelMessage(interaction, deps, state) {
 }
 
 async function handleMarketplaceCommand(interaction, deps = {}) {
+  if(launch.live())return interaction.reply(launch.redirect());
   await interaction.deferReply();
   let stockSummaries = null;
   try {
@@ -1300,6 +1302,11 @@ async function handleMarketplaceConfirmation(interaction, deps, action, token) {
       const links = await deps.getWalletLinks(interaction.guildId, interaction.user.id);
       sender = require('./madlibEconomy').canonicalMember(balanceCheck.spendable, links, deps.collectDripMemberIdCandidates);
       if (!sender || sender === balanceCheck.spendable.botMemberId) throw new Error('Unverified payment sender');
+    }
+    if (!state.web && launch.live()){
+      clearPendingConfirmation(token);
+      await interaction.editReply(launch.redirect());
+      return true;
     }
     const reservation = await reserveMarketplacePurchase(deps, {
       guildId: interaction.guildId,
@@ -1598,6 +1605,7 @@ async function handleMarketplaceButton(interaction, deps) {
   const item = getMarketplaceItem(interaction.customId);
   const isMarketplaceButton = interaction.customId === 'marketplace_open' || item || confirmMatch || deliveryMatch;
   if (!isMarketplaceButton) return false;
+  if (!deliveryMatch && launch.live())return launch.pointToShop(interaction);
 
   try {
     if (interaction.customId === 'marketplace_open') {
@@ -1641,6 +1649,7 @@ async function handleMarketplaceButton(interaction, deps) {
 async function handleMarketplaceSelectMenu(interaction, deps) {
   const selectState = parseMarketplaceSelectCustomId(interaction.customId);
   if (!selectState) return false;
+  if (launch.live())return launch.pointToShop(interaction);
 
   try {
     const selectedKey = String(interaction.values?.[0] || '').trim();
@@ -1795,8 +1804,14 @@ async function handleMarketplaceModalSubmit(interaction, deps) {
   }
 }
 
+async function publicStock(deps,guildId){
+  const all=await getMarketplaceStockSummaries(deps,guildId);
+  const {cap,remaining,item}=all.find(s=>s.item.key==='custom');
+  return {items:await stockWallet.list(resolveMarketplacePool(deps),guildId,true),
+    custom:{key:item.key,price:item.price,cap,remaining}};
+}
 async function webStore(deps, guildId, userId, exact=false) {
-  if(exact)await stockWallet.setup(resolveMarketplacePool(deps));
+
   const [items, funds, history, art] = await Promise.all([
     getMarketplaceStockSummaries(deps, guildId),
     getUserCharmBalance(deps, guildId, userId).catch(() => null),
@@ -1804,12 +1819,13 @@ async function webStore(deps, guildId, userId, exact=false) {
       `SELECT id,item_name,price,wallet_address,status,thread_id,created_at,reward_image_url,reward_opensea_url,delivery_message_id
        FROM ${MARKETPLACE_PURCHASE_TABLE} WHERE guild_id=$1 AND user_id=$2 ORDER BY id DESC LIMIT 100`,
       [guildId,userId]),
-    resolveMarketplacePool(deps).query(
+    exact ? {rows:[]} : resolveMarketplacePool(deps).query(
       `SELECT DISTINCT ON (item_key) item_key,reward_image_url FROM ${MARKETPLACE_PURCHASE_TABLE}
        WHERE guild_id=$1 AND status='delivered' AND reward_image_url LIKE 'https://%'
        ORDER BY item_key,id DESC`, [guildId]),
   ]);
   return {
+    custom: items.filter(x=>x.item.key==='custom').map(({item,cap,remaining})=>({key:item.key,price:item.price,cap,remaining}))[0],
     balance: funds?.ok ? funds.balance : null,
     items: exact ? await stockWallet.list(resolveMarketplacePool(deps),guildId,true) : items.map(({item,cap,remaining}) => ({key:item.key,name:item.name,price:item.price,cap,remaining,image:art.rows.find(r=>r.item_key===item.key)?.reward_image_url ?? null})),
     orders: history.rows.map(row => ({
@@ -1853,7 +1869,7 @@ async function webBuy(deps, client, guildId, userId, input) {
 }
 
 module.exports = {
-  webStore, webBuy,
+  publicStock, webStore, webBuy,
   MARKETPLACE_ITEMS,
   MARKETPLACE_MONTHLY_CAPS,
   MARKETPLACE_NOTICE_CHANNEL_ID,

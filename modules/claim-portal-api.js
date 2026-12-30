@@ -1,8 +1,10 @@
+const {live}=require('./marketLaunch');
 const { createServer } = require('node:http');
 const { createHash, createHmac, timingSafeEqual } = require('node:crypto');
 
 const defaultRoute = '/internal/claims/quote';
 const actions = new Map([
+  ['/internal/claims/browse','browse'],
   ['/internal/claims/inventory', 'inventory'],
   ['/internal/claims/shelf', 'shelf'],
   ['/internal/claims/store', 'store'],
@@ -37,7 +39,7 @@ function validSignature(headers, body, secrets, now, route = defaultRoute) {
   ));
 }
 
-async function startClaimPortalApi({ pool, quote, execute, status, inventory, shelf, store, buy, miracle, miracleStatus, guildId, env = process.env }) {
+async function startClaimPortalApi({ pool, quote, execute, status, inventory, browse, shelf, store, buy, miracle, miracleStatus, guildId, env = process.env }) {
   if (env.CHARM_CLAIM_PORTAL_ENABLED !== '1') return;
   const adminId = env.CHARM_CLAIM_PORTAL_ADMIN_DISCORD_ID;
   const holdersEnabled = env.CHARM_CLAIM_HOLDERS_ENABLED === '1';
@@ -67,7 +69,7 @@ async function startClaimPortalApi({ pool, quote, execute, status, inventory, sh
     CREATE INDEX IF NOT EXISTS claim_portal_nonces_expiration
       ON claim_portal_nonces (expires_at);
   `);
-  const handlers = { quote, execute, status, inventory, shelf, store, buy, miracle, miracleStatus };
+  const handlers = { quote, execute, status, inventory, browse, shelf, store, buy, miracle, miracleStatus };
   const active = new Set();
   const nextAllowed = new Map();
   const quotes = new Map();
@@ -106,7 +108,7 @@ async function startClaimPortalApi({ pool, quote, execute, status, inventory, sh
     const declaredLength = req.headers['content-length'];
     const length = declaredLength === undefined ? null : Number(declaredLength);
     if (length !== null && (!Number.isInteger(length) || length < 1 || length > 512)) return reply(413);
-    let reading = false;
+    let reading = false, key=action;
     try {
       let body = '';
       let received = 0;
@@ -130,13 +132,13 @@ async function startClaimPortalApi({ pool, quote, execute, status, inventory, sh
       // UglyDex authenticates the caller and checks current on-chain holdings
       // before signing. Keep the configured owner restriction during preview.
       const discordId = input?.discordId;
-      if (typeof discordId !== 'string' || !identity.test(discordId) ||
-          (discordId !== adminId && !holdersEnabled)) {
-        console.warn('Claim API caller identity rejected');
-        return reply(403);
-      }
-      const market = ['buy','store','inventory','shelf'].includes(action);
-      if (market && discordId !== adminId) return reply(403);
+      const market = ['buy','store','inventory','shelf','browse'].includes(action);
+      const guest=action==='browse';
+      const publicAction=['buy','shelf','browse'].includes(action)&&live(now);
+      if (guest ? (!publicAction||discordId!=='guest') :
+        (!identity.test(discordId??'') || typeof discordId!=='string' ||
+         (discordId!==adminId && !(market?publicAction:holdersEnabled))))return reply(403);
+      if (action==='buy' && live(now) && !/^(custom|nft[1-9]\d{0,18}v[1-9]\d{0,9})$/.test(input.item??''))return reply(400);
       if (action === 'buy' && (
         !/^(?:[a-z]{3,12}|nft[1-9]\d{0,18}v[1-9]\d{0,9})$/.test(input.item ?? '') ||
         !Number.isSafeInteger(input.price) ||
@@ -144,11 +146,11 @@ async function startClaimPortalApi({ pool, quote, execute, status, inventory, sh
         typeof input.requestId !== 'string'
       )) return reply(400);
       const hasCursor = Object.hasOwn(input, 'historyBefore');
-      const size = { inventory: input.action==='edit'?5:2, shelf:1, store: 1, buy: 5, miracle: 2, miracleStatus: 2, quote: hasCursor ? 2 : 1, status: 2, execute: 3 }[action];
+      const size = { inventory: input.action==='edit'?5:2, browse:1, shelf:1, store: 1, buy: 5, miracle: 2, miracleStatus: 2, quote: hasCursor ? 2 : 1, status: 2, execute: 3 }[action];
       if (
         Object.keys(input).length !== size ||
         (hasCursor && (action !== 'quote' || typeof input.historyBefore !== 'string' || !/^[0-9]{1,18}$/.test(input.historyBefore))) ||
-        (!['store','inventory','shelf','quote'].includes(action) && !requestIdPattern.test(input.requestId ?? '')) ||
+        (!['browse','store','inventory','shelf','quote'].includes(action) && !requestIdPattern.test(input.requestId ?? '')) ||
         (action === 'execute' && !confirmationPattern.test(input.confirmed ?? ''))
       ) return reply(400);
       if (action === 'quote') {
@@ -161,11 +163,13 @@ async function startClaimPortalApi({ pool, quote, execute, status, inventory, sh
       } else if (action === 'miracle') {
         // Database uniqueness arbitrates concurrent requests across replicas.
         if (!/^[a-f0-9]{64}$/.test(input.requestId)) return reply(400);
-      } else if (action !== 'miracleStatus' && action !== 'inventory') {
-        if (active.has(action) || now < (nextAllowed.get(action) ?? 0)) return reply(429);
-        active.add(action);
+      } else if (action !== 'miracleStatus' && action !== 'inventory' && !guest) {
+        if(market)key=action+':'+discordId;
+        if(nextAllowed.size>500)for(const [id,time] of nextAllowed)if(time<now)nextAllowed.delete(id);
+        if (active.has(key) || now < (nextAllowed.get(key) ?? 0)) return reply(429);
+        active.add(key);
         reading = true;
-        nextAllowed.set(action, now + 1250);
+        nextAllowed.set(key, now + 1250);
       }
       await pool.query('DELETE FROM claim_portal_nonces WHERE expires_at < NOW()');
       const nonce = await pool.query(
@@ -184,7 +188,7 @@ async function startClaimPortalApi({ pool, quote, execute, status, inventory, sh
       console.warn('Claim API operation could not finish', action, code);
       if (!res.headersSent && !res.destroyed) reply(503);
     } finally {
-      if (reading) active.delete(action);
+      if (reading) active.delete(key);
     }
   });
   await new Promise((resolve, reject) => {

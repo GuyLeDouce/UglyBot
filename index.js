@@ -1315,6 +1315,7 @@ client.once(Events.ClientReady, async (c) => {
   try { await registerSlashCommands(c); } catch (e) {
     console.error('Slash register error:', e.message);
   }
+  void require('./modules/marketLaunch').schedule(c,GUILD_ID,prizesPool);
   startMarketplaceRaffleProcessor();
   try {
     mawEvent.startMawWatchers();
@@ -11237,6 +11238,7 @@ seedMarketWallet().catch(()=>console.warn('Marketplace wallet needs manual refre
 
 require('./modules/claim-portal-api').startClaimPortalApi({
   inventory: (guild, user, input) => require('./modules/marketInventory').inventory(getMarketplaceCommandDeps(),guild,input),
+  browse: (guild) => marketplaceCommand.publicStock(getMarketplaceCommandDeps(),guild),
   shelf: (guild, user) => marketplaceCommand.webStore(getMarketplaceCommandDeps(),guild,user,true),
   store: (guild, user) => marketplaceCommand.webStore(getMarketplaceCommandDeps(), guild, user),
   buy: (guild, user, input) => marketplaceCommand.webBuy(getMarketplaceCommandDeps(), client, guild, user, input),
